@@ -39,10 +39,10 @@ class GemmaEngine(context: Context, private val modelFile: File) {
   private var warmTokenLimit = if (contextTokens >= 8192) 6000 else 2800
   private var engine: Engine? = null
   private val turnLock = Mutex()
+  // Pin the 900-token Vision SYSTEM preface in VRAM while capping total open Conversations at 2
+  // (`visionPrefaceSlot` + `workSlot`) so Adreno GPU KV memory never spills or throttles tok/s.
   private var visionPrefaceSlot: Conversation? = null
   private var visionPrefaceSystem: String? = null
-  private var textPrefaceSlot: Conversation? = null
-  private var textPrefaceSystem: String? = null
   private var workSlot: Conversation? = null
   private var workSystem: String? = null
   private var activeTaskId: Long = 0
@@ -99,22 +99,29 @@ class GemmaEngine(context: Context, private val modelFile: File) {
   suspend fun prewarm(system: String) {
     turnLock.withLock {
       val eng = engine ?: return@withLock
-      ensurePreface(eng, system)
+      if (system !== SYSTEM_TEXT_LANE && system != SYSTEM_TEXT_LANE) {
+        ensureVisionPreface(eng, system)
+      }
     }
   }
 
   /**
-   * Pre-clone the matching KV `workSlot` (e.g. while `takeScreenshot()` is in flight on Lane C)
+   * Pre-clone the Vision KV `workSlot` while `takeScreenshot()` is in flight on Lane C
    * so GPU prompt prefill starts immediately once the Set-of-Mark JPEG arrives.
    */
   suspend fun prepareWorkSlot(system: String) {
     turnLock.withLock {
       val eng = engine ?: return@withLock
-      val preface = ensurePreface(eng, system)
       val cur = workSlot
       if (cur != null && cur.isAlive && workSystem == system) return@withLock
       closeWork()
-      workSlot = cloneOrCreate(eng, preface, system)
+      val isTextLane = system === SYSTEM_TEXT_LANE || system == SYSTEM_TEXT_LANE
+      workSlot = if (isTextLane) {
+        createConversation(eng, system)
+      } else {
+        val preface = ensureVisionPreface(eng, system)
+        cloneOrCreate(eng, preface, system)
+      }
       workSystem = system
     }
   }
@@ -157,9 +164,9 @@ class GemmaEngine(context: Context, private val modelFile: File) {
     if (imageBytes != null) contents.add(Content.ImageBytes(imageBytes))
     contents.add(Content.Text(text))
 
+    val isTextLane = system === SYSTEM_TEXT_LANE || system == SYSTEM_TEXT_LANE
     var overflowRetries = 0
     while (true) {
-      val preface = ensurePreface(eng, system)
       var conv = workSlot
       val currentTokens = try { conv?.getTokenCount() } catch (_: Exception) { null }
       if (conv != null && (!conv.isAlive || workSystem != system || (currentTokens ?: 0) > warmTokenLimit)) {
@@ -168,7 +175,14 @@ class GemmaEngine(context: Context, private val modelFile: File) {
         conv = null
       }
       if (conv == null) {
-        conv = cloneOrCreate(eng, preface, system)
+        // Lane B never evicts `visionPrefaceSlot` and never allocates a 3rd 8192-token KV buffer:
+        // `workSlot` is closed above first, so at most 2 Conversations ever coexist in GPU VRAM.
+        conv = if (isTextLane) {
+          createConversation(eng, system)
+        } else {
+          val preface = ensureVisionPreface(eng, system)
+          cloneOrCreate(eng, preface, system)
+        }
         workSlot = conv
         workSystem = system
       }
@@ -366,20 +380,7 @@ class GemmaEngine(context: Context, private val modelFile: File) {
     }
   }
 
-  private fun ensurePreface(eng: Engine, system: String): Conversation {
-    val isTextLane = system === SYSTEM_TEXT_LANE || system == SYSTEM_TEXT_LANE
-    if (isTextLane) {
-      val current = textPrefaceSlot
-      if (current != null && current.isAlive && textPrefaceSystem == system) return current
-      try { current?.close() } catch (_: Exception) {}
-      textPrefaceSlot = null
-      textPrefaceSystem = null
-      val conv = createConversation(eng, system)
-      textPrefaceSlot = conv
-      textPrefaceSystem = system
-      Log.i(TAG, "textPrefaceSlot warm (${try { conv.getTokenCount() } catch (_: Exception) { -1 }} tokens)")
-      return conv
-    }
+  private fun ensureVisionPreface(eng: Engine, system: String): Conversation {
     val current = visionPrefaceSlot
     if (current != null && current.isAlive && visionPrefaceSystem == system) return current
     try { current?.close() } catch (_: Exception) {}
@@ -441,9 +442,6 @@ class GemmaEngine(context: Context, private val modelFile: File) {
     try { visionPrefaceSlot?.close() } catch (_: Exception) {}
     visionPrefaceSlot = null
     visionPrefaceSystem = null
-    try { textPrefaceSlot?.close() } catch (_: Exception) {}
-    textPrefaceSlot = null
-    textPrefaceSystem = null
     try { engine?.close() } catch (_: Exception) {}
     engine = null
   }

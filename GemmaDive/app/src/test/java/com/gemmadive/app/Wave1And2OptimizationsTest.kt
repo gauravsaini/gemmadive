@@ -404,9 +404,9 @@ class Wave1And2OptimizationsTest {
     val vpTopEdge = ControlService.computeSomViewport(w, h, listOf(topEdgeBtn))
     assertEquals(0, vpTopEdge.cropTop)
 
-    // Dense screen (> 28 actionable controls) keeps full 720p short edge so badges stay legible
-    val denseControls = (1..34).map { i ->
-      val cy = 240 + i * 75
+    // Dense screen (> 36 actionable controls) keeps full 720p short edge so badges stay legible
+    val denseControls = (1..40).map { i ->
+      val cy = 240 + i * 65
       DiveElement(
         index = i,
         kind = "Button",
@@ -414,9 +414,9 @@ class Wave1And2OptimizationsTest {
         cx = 720,
         cy = cy,
         left = 100,
-        top = cy - 30,
+        top = cy - 28,
         right = 1340,
-        bottom = cy + 30,
+        bottom = cy + 28,
         clickable = true,
       )
     }

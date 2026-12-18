@@ -1618,7 +1618,7 @@ class ControlService : AccessibilityService() {
   companion object {
     const val SOM_MAX_SHORT_EDGE = 720
     const val SOM_FAST_SHORT_EDGE = 576
-    const val SOM_FAST_MAX_ACTIONABLE = 28
+    const val SOM_FAST_MAX_ACTIONABLE = 36
     const val RICH_WEB_CONTROL_THRESHOLD = 8
 
     @Volatile var instance: ControlService? = null
@@ -1630,7 +1630,8 @@ class ControlService : AccessibilityService() {
     /**
      * Compute safe top/bottom dead-margin crop (trimming static portrait status/navigation bars
      * without clipping any actionable control or its yellow Set-of-Mark badge) and select 576p
-     * short-edge width when badges stay tall enough to read, or 720p on dense pages.
+     * short-edge width when numbered yellow badges (>= 20px bold font) stay clean and uncrowded,
+     * stepping up to 720p only on ultra-dense pages (> 36 actionable controls).
      */
     fun computeSomViewport(
       srcW: Int,
@@ -1660,10 +1661,9 @@ class ControlService : AccessibilityService() {
       }
       val cropHeight = (h - safeTop - safeBottom).coerceIn(max(1, h / 2), h - safeTop)
 
-      val shortRaw = min(w, cropHeight).coerceAtLeast(1)
-      val minControlH = actionable.minOfOrNull { (it.bottom - it.top).coerceAtLeast(1) } ?: shortRaw
-      val scaledMinAt576 = (minControlH * min(shortRaw, SOM_FAST_SHORT_EDGE)) / shortRaw
-      val targetShortEdge = if (actionable.size <= SOM_FAST_MAX_ACTIONABLE && scaledMinAt576 >= 18) {
+      // Yellow Set-of-Mark badges enforce a crisp >= 20px bold font floor (`badgeHeight ~ 29px`)
+      // even at 576p width; only step up to 720p when > 36 controls crowd the viewport.
+      val targetShortEdge = if (actionable.size <= SOM_FAST_MAX_ACTIONABLE) {
         SOM_FAST_SHORT_EDGE
       } else {
         SOM_MAX_SHORT_EDGE
