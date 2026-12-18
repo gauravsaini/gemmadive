@@ -507,6 +507,7 @@ class VoiceService : Service() {
     override fun onEvent(eventType: Int, params: Bundle?) = markAlive()
 
     override fun onPartialResults(partialResults: Bundle?) {
+      CoreScheduler.boostCurrentThreadRealtime()
       markAlive()
       val partials = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
         ?.map { it.trim() }?.filter { it.isNotEmpty() }.orEmpty()

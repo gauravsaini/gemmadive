@@ -22,6 +22,8 @@ object FrameRing {
   const val THUMB_H = 60
   private const val FRESH_MS = 450L
   private const val STATIC_FRESH_MS = 900L
+  /** 2-Stage Satellite Optical Zoom: keep single latest raw full-res frame in RAM for 2 seconds. */
+  const val OPTICAL_ZOOM_TTL_MS = 2_000L
   /** Mean pixel luma delta >= 1.8% counts as a genuine visual change on screen. */
   const val CHANGE_THRESHOLD_PCT = 1.8f
   /** Per-pixel luma delta >= 14/255 (~5.5%) marks an event-driven changed pixel. */
@@ -99,15 +101,86 @@ object FrameRing {
   /** Return a fresh cached copy if UI signature and epoch are unchanged within the reuse window. */
   fun reuseIfFresh(currentSig: String): Bitmap? = synchronized(lock) {
     val cur = latest ?: return null
+    val age = clockMs() - cur.capturedAtElapsed
+    if (age > OPTICAL_ZOOM_TTL_MS) {
+      evictLatestLocked()
+      return null
+    }
     if (cur.epoch != epochCounter.get()) return null
     val maxAge = if (cur.diffFromPrevPct < CHANGE_THRESHOLD_PCT) STATIC_FRESH_MS else FRESH_MS
-    val age = clockMs() - cur.capturedAtElapsed
     if (age < 0L || age > maxAge || cur.uiSig != currentSig || cur.bitmap.isRecycled) return null
     try {
       cur.bitmap.copy(Bitmap.Config.ARGB_8888, true)
     } catch (_: Exception) {
       null
     }
+  }
+
+  /** True when the 2-second full-resolution raw frame is still available in RAM for Stage-2 Optical Zoom. */
+  fun hasFreshOpticalRaw(nowMs: Long = clockMs()): Boolean = synchronized(lock) {
+    val cur = latest ?: return@synchronized false
+    val age = nowMs - cur.capturedAtElapsed
+    if (age > OPTICAL_ZOOM_TTL_MS) {
+      evictLatestLocked()
+      return@synchronized false
+    }
+    age >= 0L && cur.epoch == epochCounter.get() && !cur.bitmap.isRecycled
+  }
+
+  /** Returns `(width, height)` of the retained 2-second raw frame if still valid. */
+  fun opticalRawDimensions(nowMs: Long = clockMs()): Pair<Int, Int>? = synchronized(lock) {
+    val cur = latest ?: return@synchronized null
+    val age = nowMs - cur.capturedAtElapsed
+    if (age < 0L || age > OPTICAL_ZOOM_TTL_MS || cur.epoch != epochCounter.get() || cur.bitmap.isRecycled) {
+      if (age > OPTICAL_ZOOM_TTL_MS) evictLatestLocked()
+      return@synchronized null
+    }
+    cur.bitmap.width to cur.bitmap.height
+  }
+
+  /**
+   * 2-Stage Satellite Optical Zoom:
+   * Extracts a 1:1 native full-resolution pixel patch straight from the 2-second raw frame in RAM
+   * (0ms screenshot capture, 0 downscale blur, preserving crisp tiny text and small icons).
+   */
+  fun cropOpticalRaw(
+    cropLeft: Int,
+    cropTop: Int,
+    cropWidth: Int,
+    cropHeight: Int,
+    nowMs: Long = clockMs(),
+  ): Bitmap? = synchronized(lock) {
+    val cur = latest ?: return@synchronized null
+    val age = nowMs - cur.capturedAtElapsed
+    if (age < 0L || age > OPTICAL_ZOOM_TTL_MS || cur.epoch != epochCounter.get() || cur.bitmap.isRecycled) {
+      if (age > OPTICAL_ZOOM_TTL_MS) evictLatestLocked()
+      return@synchronized null
+    }
+    val srcW = cur.bitmap.width.coerceAtLeast(1)
+    val srcH = cur.bitmap.height.coerceAtLeast(1)
+    val cl = cropLeft.coerceIn(0, (srcW - 1).coerceAtLeast(0))
+    val ct = cropTop.coerceIn(0, (srcH - 1).coerceAtLeast(0))
+    val cw = cropWidth.coerceIn(1, srcW - cl)
+    val ch = cropHeight.coerceIn(1, srcH - ct)
+    try {
+      Bitmap.createBitmap(cur.bitmap, cl, ct, cw, ch).copy(Bitmap.Config.ARGB_8888, true)
+    } catch (_: Exception) {
+      null
+    }
+  }
+
+  /** Release retained raw Bitmap once the 2-second Optical Zoom window expires. */
+  fun evictExpiredOpticalRaw(nowMs: Long = clockMs()): Boolean = synchronized(lock) {
+    val cur = latest ?: return@synchronized false
+    if (nowMs - cur.capturedAtElapsed > OPTICAL_ZOOM_TTL_MS) {
+      evictLatestLocked()
+      true
+    } else false
+  }
+
+  private fun evictLatestLocked() {
+    try { latest?.bitmap?.recycle() } catch (_: Exception) {}
+    latest = null
   }
 
   /**

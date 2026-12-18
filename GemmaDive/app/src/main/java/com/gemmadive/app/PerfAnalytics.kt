@@ -18,9 +18,13 @@ object PerfAnalytics {
   private const val TAG = "PerfAnalytics"
   private const val FILE_NAME = "analytics.jsonl"
   private const val MAX_LINES = 320
+  private const val COMPACT_INTERVAL = 64
   private val lock = Any()
+  private val fileLock = Any()
   private val seq = AtomicLong(0)
+  private val appendCounter = AtomicLong(0)
   @Volatile private var appContext: Context? = null
+  @Volatile var onStepTelemetrySample: ((observeMs: Long, settleMs: Long) -> Unit)? = null
   private var current: TaskTrace? = null
 
   fun init(context: Context) {
@@ -42,22 +46,51 @@ object PerfAnalytics {
   fun finish(trace: TaskTrace, success: Boolean, reason: String) {
     synchronized(lock) { if (current === trace) current = null }
     trace.finish(success, reason)
-    Log.i(TAG, trace.summary())
-    persist(trace.toJson())
+    val obsSample = trace.recordedObserveMsLong()
+    val setSample = trace.recordedSettleMsLong()
+    try {
+      onStepTelemetrySample?.invoke(obsSample, setSample)
+    } catch (_: Throwable) {}
+    // Principle #6 (Strict Core Scheduling): never block active control thread on JSON serialization or flash I/O.
+    CoreScheduler.submitBackgroundIo {
+      Log.i(TAG, trace.summary())
+      persistAsyncOnBgThread(trace.toJson())
+    }
   }
 
-  private fun persist(line: String) {
+  internal fun persistLineToFile(
+    file: File,
+    line: String,
+    forceCompact: Boolean = false,
+  ) {
+    synchronized(fileLock) {
+      file.parentFile?.mkdirs()
+      val count = appendCounter.incrementAndGet()
+      val shouldCompact = forceCompact || (count % COMPACT_INTERVAL == 0L)
+      if (!shouldCompact) {
+        java.io.FileOutputStream(file, true).use { fos ->
+          fos.write((line + "\n").toByteArray(Charsets.UTF_8))
+        }
+      } else {
+        val existing = if (file.exists()) file.readLines() else emptyList()
+        val trimmed = (existing + line).takeLast(MAX_LINES)
+        file.writeText(trimmed.joinToString("\n", postfix = "\n"))
+      }
+    }
+  }
+
+  private fun persistAsyncOnBgThread(line: String) {
     val ctx = appContext ?: return
     try {
       val file = File(ctx.filesDir, FILE_NAME)
-      synchronized(lock) {
-        val existing = if (file.exists()) file.readLines() else emptyList()
-        file.writeText((existing + line).takeLast(MAX_LINES).joinToString("\n", postfix = "\n"))
-      }
+      persistLineToFile(file, line, forceCompact = false)
     } catch (e: Exception) {
       Log.w(TAG, "persist failed: ${e.message}")
     }
   }
+
+  internal fun flushForTest(timeoutMs: Long = 1_000L): Boolean =
+    CoreScheduler.awaitBackgroundIdle(timeoutMs)
 
   class TaskTrace internal constructor(
     val id: Long,
@@ -108,6 +141,8 @@ object PerfAnalytics {
     @Synchronized fun addAction(ms: Double) { actionMs += ms; actions++ }
     @Synchronized fun addSettle(ms: Double) { settleMs += ms }
     @Synchronized fun addParse(ms: Double) { parseMs += ms }
+    @Synchronized fun recordedObserveMsLong(): Long = observeMs.roundToInt().toLong().coerceAtLeast(0L)
+    @Synchronized fun recordedSettleMsLong(): Long = settleMs.roundToInt().toLong().coerceAtLeast(0L)
     @Synchronized fun addEngramRouteUs(us: Double) { engramRouteUsTotal += us; engramRouteCalls++ }
     @Synchronized fun addSkipped() { skipped++ }
     @Synchronized fun addStuck() { stuck++ }

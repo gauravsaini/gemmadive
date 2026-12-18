@@ -149,6 +149,7 @@ object UiEngram {
 
   private val lock = Any()
   @Volatile private var mmap: MappedByteBuffer? = null
+  private val bgFlushScheduled = java.util.concurrent.atomic.AtomicBoolean(false)
   // ~37 KB L1-resident header mirror: rejects probe misses lock-free without touching UFS mmap.
   private val headerFps = LongArray(TOTAL_SLOTS)
   private val headerOrders = ByteArray(TOTAL_SLOTS)
@@ -1241,6 +1242,20 @@ object UiEngram {
     buf.put(raw)
     headerFps[slotIdx] = rec.fingerprint
     headerOrders[slotIdx] = rec.order.toByte()
+    scheduleBackgroundFlush()
+  }
+
+  /** Principle #6: Coalesced background mmap flush on low-priority I/O queue (never blocks tap/control loop). */
+  private fun scheduleBackgroundFlush() {
+    if (!bgFlushScheduled.compareAndSet(false, true)) return
+    CoreScheduler.submitBackgroundIo {
+      try {
+        mmap?.force()
+      } catch (_: Throwable) {
+      } finally {
+        bgFlushScheduled.set(false)
+      }
+    }
   }
 
   private fun readFixedString(buf: MappedByteBuffer, offset: Int, cap: Int): String {

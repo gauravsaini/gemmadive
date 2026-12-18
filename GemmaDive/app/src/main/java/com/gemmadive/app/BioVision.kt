@@ -5,20 +5,32 @@ import kotlin.math.max
 import kotlin.math.min
 
 /**
- * Six Bio-Inspired Vision Primitives for GemmaDive Lane C:
+ * Six Bio-Inspired Vision Primitives + 2-Stage Satellite Optical Zoom for GemmaDive Lane C:
  * 1. Foveated Vision (sharp crop around modal/target/unlabeled region instead of flat full screen)
  * 2. Change-Only Vision (tight crop around FrameRing changed-pixel bounding box)
  * 3. Figure-Ground Separation (modal foreground isolation + background dimming on dense screens)
  * 4. Two-Stream Vision ("Where" via fast A11y bounds vs. "What" GPU Vision only for unlabeled regions)
  * 5. Visual Permanence (12s volatile RAM cache of recent screen descriptions across popups/keyboards)
  * 6. Motion & Flow Cues (96x60 shift vector from FrameRing for scroll-end and slide direction)
+ * 7. Satellite Coarse-to-Fine + 2-Stage Optical Zoom (`SCOUT_OVERVIEW` 432p + `TARGET_PATCH_FOVEA`
+ *    ~384px + `OPTICAL_ZOOM_1TO1` 1:1 native full-res crop from FrameRing's 2-second raw frame)
  */
 object BioVision {
+  /** Stage-1 wide scout short-edge resolution (~44% fewer pixels than 576p while keeping 20px badges crisp). */
+  const val SCOUT_SHORT_EDGE = 432
+  /** Coarse-to-fine localized target patch short edge (~60% fewer image tokens on weak GPUs). */
+  const val TARGET_PATCH_SHORT_EDGE = 384
+  /** Stage-2 1:1 native full-resolution Optical Zoom patch size (~448x448 native pixels, zero downscale blur). */
+  const val OPTICAL_PATCH_PX = 448
+
   enum class CropMode {
     FULL_OVERVIEW,
+    SCOUT_OVERVIEW,
     MODAL_FOVEA,
+    TARGET_PATCH_FOVEA,
     CHANGE_STRIP,
     UNLABELED_CLUSTER_FOVEA,
+    OPTICAL_ZOOM_1TO1,
   }
 
   data class TwoStreamAssessment(
@@ -57,8 +69,9 @@ object BioVision {
   }
 
   /**
-   * Principle 1 (Foveated Vision) + Principle 2 (Change-Only Vision) + Principle 4 (Unlabeled Fovea):
-   * Selects the tightest safe viewport crop so the GPU encodes sharp detail only where needed.
+   * Principle 1 (Foveated Vision) + Principle 2 (Change-Only) + Satellite Principle #5 (Coarse-to-Fine Crop):
+   * Selects the tightest safe viewport crop so the GPU encodes sharp detail only where needed,
+   * or sends a lightweight `SCOUT_OVERVIEW` (`432p`) when scouting a wide layout first.
    */
   fun selectFoveatedViewport(
     srcW: Int,
@@ -67,6 +80,8 @@ object BioVision {
     changedBoxNorm: FrameRing.NormalizedBox? = null,
     modalBoundsPx: IntArray? = null, // [left, top, right, bottom] when a modal/sheet is active
     unlabeledElements: List<DiveElement> = emptyList(),
+    targetCandidates: List<DiveElement> = emptyList(),
+    preferScout: Boolean = false,
   ): ControlService.SomViewport {
     val w = srcW.coerceAtLeast(1)
     val h = srcH.coerceAtLeast(1)
@@ -96,7 +111,40 @@ object BioVision {
       }
     }
 
-    // 2. Change-Only Strip: tight crop around changed pixels (dialog, toast, dropdown, keyboard).
+    // 2. Satellite #5 Coarse-to-Fine Target Patch (~384x384 sharp zone around candidate A11y bounds).
+    if (targetCandidates.isNotEmpty() && targetCandidates.size <= 6) {
+      val minL = targetCandidates.minOf { it.left }
+      val minT = targetCandidates.minOf { it.top }
+      val maxR = targetCandidates.maxOf { it.right }
+      val maxB = targetCandidates.maxOf { it.bottom }
+      val padX = (w * 0.08f).toInt().coerceAtLeast(48)
+      val padY = (h * 0.06f).toInt().coerceAtLeast(64)
+      val rawL = (minL - padX).coerceIn(0, w - 1)
+      val rawT = (minT - padY).coerceIn(0, h - 1)
+      val rawR = (maxR + padX).coerceIn(rawL + 1, w)
+      val rawB = (maxB + padY).coerceIn(rawT + 1, h)
+      val cw = (rawR - rawL).coerceAtLeast(min(w, TARGET_PATCH_SHORT_EDGE))
+      val ch = (rawB - rawT).coerceAtLeast(min(h, TARGET_PATCH_SHORT_EDGE))
+      val cx = (rawL + rawR) / 2
+      val cy = (rawT + rawB) / 2
+      val effL = (cx - cw / 2).coerceIn(0, (w - cw).coerceAtLeast(0))
+      val effT = (cy - ch / 2).coerceIn(0, (h - ch).coerceAtLeast(0))
+      val areaRatio = (cw.toFloat() * ch.toFloat()) / (w.toFloat() * h.toFloat())
+      if (areaRatio <= 0.42f) {
+        val (dstW, dstH) = ControlService.computeSomDimensions(cw, ch, OPTICAL_PATCH_PX)
+        return ControlService.SomViewport(
+          cropLeft = effL,
+          cropTop = effT,
+          cropWidth = cw,
+          cropHeight = ch,
+          dstW = dstW,
+          dstH = dstH,
+          mode = CropMode.TARGET_PATCH_FOVEA,
+        )
+      }
+    }
+
+    // 3. Change-Only Strip: tight crop around changed pixels (dialog, toast, dropdown, keyboard).
     if (changedBoxNorm != null && changedBoxNorm.areaRatio in 0.02f..0.52f) {
       val padX = (w * 0.06f).toInt()
       val padY = (h * 0.05f).toInt()
@@ -104,13 +152,14 @@ object BioVision {
       val ct = (changedBoxNorm.top * h).toInt().minus(padY).coerceIn(0, h - 1)
       val cr = (changedBoxNorm.right * w).toInt().plus(padX).coerceIn(cl + 1, w)
       val cb = (changedBoxNorm.bottom * h).toInt().plus(padY).coerceIn(ct + 1, h)
-      val cw = (cr - cl).coerceAtLeast(min(w, w / 2))
-      val ch = (cb - ct).coerceAtLeast(min(h, h / 5))
+      val cw = (cr - cl).coerceAtLeast(min(w, max(TARGET_PATCH_SHORT_EDGE, w / 2)))
+      val ch = (cb - ct).coerceAtLeast(min(h, max(TARGET_PATCH_SHORT_EDGE, h / 5)))
       val effL = cl.coerceIn(0, (w - cw).coerceAtLeast(0))
       val effT = ct.coerceIn(0, (h - ch).coerceAtLeast(0))
       val effArea = (cw.toFloat() * ch.toFloat()) / (w.toFloat() * h.toFloat())
       if (effArea <= 0.68f) {
-        val (dstW, dstH) = ControlService.computeSomDimensions(cw, ch, ControlService.SOM_FAST_SHORT_EDGE)
+        val shortCap = if (effArea <= 0.30f) OPTICAL_PATCH_PX else ControlService.SOM_FAST_SHORT_EDGE
+        val (dstW, dstH) = ControlService.computeSomDimensions(cw, ch, shortCap)
         return ControlService.SomViewport(
           cropLeft = effL,
           cropTop = effT,
@@ -123,14 +172,14 @@ object BioVision {
       }
     }
 
-    // 3. Two-Stream Unlabeled-Icon Fovea: when unlabeled icon buttons cluster in <= 45% of screen height.
+    // 4. Two-Stream Unlabeled-Icon Fovea: when unlabeled icon buttons cluster in <= 45% of screen height.
     if (unlabeledElements.isNotEmpty() && unlabeledElements.size <= 10) {
       val minT = unlabeledElements.minOf { it.top }
       val maxB = unlabeledElements.maxOf { it.bottom }
       val padY = (h * 0.05f).toInt()
       val ct = (minT - padY).coerceIn(0, h - 1)
       val cb = (maxB + padY).coerceIn(ct + 1, h)
-      val ch = (cb - ct).coerceAtLeast(min(h, h / 5))
+      val ch = (cb - ct).coerceAtLeast(min(h, max(TARGET_PATCH_SHORT_EDGE, h / 5)))
       val effT = ct.coerceIn(0, (h - ch).coerceAtLeast(0))
       if (ch.toFloat() / h.toFloat() <= 0.48f) {
         val (dstW, dstH) = ControlService.computeSomDimensions(w, ch, ControlService.SOM_FAST_SHORT_EDGE)
@@ -146,7 +195,79 @@ object BioVision {
       }
     }
 
-    return ControlService.computeSomViewport(w, h, elements)
+    // 5. Stage-1 Satellite Scout Overview: fast 432p wide scout before any 1:1 Optical Zoom crop.
+    val base = ControlService.computeSomViewport(w, h, elements)
+    val actionableCount = elements.count { it.actionable }
+    if (preferScout && actionableCount <= 28) {
+      val effCropW = if (base.cropWidth > 0) base.cropWidth else w
+      val (scoutW, scoutH) = ControlService.computeSomDimensions(effCropW, base.cropHeight, SCOUT_SHORT_EDGE)
+      return base.copy(
+        dstW = scoutW,
+        dstH = scoutH,
+        mode = CropMode.SCOUT_OVERVIEW,
+      )
+    }
+    return base
+  }
+
+  /**
+   * 2-Stage Satellite Optical Zoom (Stage 2):
+   * Computes a 1:1 native full-resolution (`dstW == cropWidth`, `dstH == cropHeight`, ZERO downscale!)
+   * viewport centered at `(centerXNorm, centerYNorm)` in 0..1000 screen coordinates so small text
+   * and tiny icons are cropped straight from the 2-second raw frame with zero lost pixels.
+   */
+  fun computeOpticalZoomViewport(
+    srcW: Int,
+    srcH: Int,
+    centerXNorm: Double,
+    centerYNorm: Double,
+    patchPx: Int = OPTICAL_PATCH_PX,
+  ): ControlService.SomViewport {
+    val w = srcW.coerceAtLeast(1)
+    val h = srcH.coerceAtLeast(1)
+    val cw = patchPx.coerceIn(min(w, 256), w)
+    val ch = patchPx.coerceIn(min(h, 256), h)
+    val cx = ((centerXNorm.coerceIn(0.0, 1000.0) / 1000.0) * w).toInt()
+    val cy = ((centerYNorm.coerceIn(0.0, 1000.0) / 1000.0) * h).toInt()
+    val cl = (cx - cw / 2).coerceIn(0, (w - cw).coerceAtLeast(0))
+    val ct = (cy - ch / 2).coerceIn(0, (h - ch).coerceAtLeast(0))
+    return ControlService.SomViewport(
+      cropLeft = cl,
+      cropTop = ct,
+      cropWidth = cw,
+      cropHeight = ch,
+      dstW = cw,
+      dstH = ch,
+      mode = CropMode.OPTICAL_ZOOM_1TO1,
+    )
+  }
+
+  /** Pick automatic Stage-2 Optical Zoom focus center (0..1000) when Stage-1 Scout needs finer detail. */
+  fun suggestOpticalZoomCenter(
+    srcW: Int,
+    srcH: Int,
+    elements: List<DiveElement>,
+    changedBoxNorm: FrameRing.NormalizedBox?,
+    unlabeledElements: List<DiveElement>,
+  ): Pair<Double, Double> {
+    val w = srcW.coerceAtLeast(1).toDouble()
+    val h = srcH.coerceAtLeast(1).toDouble()
+    if (changedBoxNorm != null) {
+      val cx = ((changedBoxNorm.left + changedBoxNorm.right) * 0.5f * 1000f).toDouble().coerceIn(0.0, 1000.0)
+      val cy = ((changedBoxNorm.top + changedBoxNorm.bottom) * 0.5f * 1000f).toDouble().coerceIn(0.0, 1000.0)
+      return cx to cy
+    }
+    if (unlabeledElements.isNotEmpty()) {
+      val avgX = unlabeledElements.map { it.cx }.average()
+      val avgY = unlabeledElements.map { it.cy }.average()
+      return ((avgX * 1000.0 / w).coerceIn(0.0, 1000.0)) to ((avgY * 1000.0 / h).coerceIn(0.0, 1000.0))
+    }
+    val actionable = elements.filter { it.actionable && it.enabled }
+    if (actionable.isNotEmpty()) {
+      val mid = actionable[actionable.size / 2]
+      return ((mid.cx * 1000.0 / w).coerceIn(0.0, 1000.0)) to ((mid.cy * 1000.0 / h).coerceIn(0.0, 1000.0))
+    }
+    return 500.0 to 500.0
   }
 
   /**

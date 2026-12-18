@@ -485,11 +485,13 @@ class ControlService : AccessibilityService() {
     } else null
   }
 
-  /** Crop dead margins or foveated ROI, downscale to 576p/720p, and draw Set-of-Mark badges. */
+  /** Crop dead margins or foveated ROI, downscale to 432p/576p/720p, and draw Set-of-Mark badges. */
   fun annotateWithViewport(
     raw: Bitmap,
     els: List<DiveElement>,
     preferredViewport: SomViewport? = null,
+    targetCandidates: List<DiveElement> = emptyList(),
+    preferScout: Boolean = false,
   ): CapturedSomFrame {
     val vp = preferredViewport ?: BioVision.selectFoveatedViewport(
       srcW = raw.width,
@@ -498,9 +500,36 @@ class ControlService : AccessibilityService() {
       changedBoxNorm = FrameRing.lastChangedBox,
       modalBoundsPx = activeModalBoundsPx(),
       unlabeledElements = els.filter { it.actionable && it.enabled && it.label.isBlank() },
+      targetCandidates = targetCandidates,
+      preferScout = preferScout,
     )
-    val annotated = annotate(raw, els, vp)
+    val annotated = annotate(raw, els, vp, sourceIsAlreadyCropped = false)
     return CapturedSomFrame(annotated, vp)
+  }
+
+  /**
+   * 2-Stage Satellite Optical Zoom (Stage 2):
+   * Extracts a 1:1 native full-resolution patch directly from FrameRing's 2-second raw frame in RAM
+   * (0ms screenshot capture, zero downscale blur) and renders crisp Set-of-Mark badges on the zoomed zone.
+   */
+  suspend fun annotateOpticalZoomFromRaw(
+    els: List<DiveElement>,
+    centerXNorm: Double,
+    centerYNorm: Double,
+    patchPx: Int = BioVision.OPTICAL_PATCH_PX,
+  ): CapturedSomFrame {
+    val dims = FrameRing.opticalRawDimensions()
+    val fullW = dims?.first ?: screenWidth
+    val fullH = dims?.second ?: screenHeight
+    val vp = BioVision.computeOpticalZoomViewport(fullW, fullH, centerXNorm, centerYNorm, patchPx)
+    val preCropped = FrameRing.cropOpticalRaw(vp.cropLeft, vp.cropTop, vp.cropWidth, vp.cropHeight)
+    if (preCropped != null) {
+      val annotated = annotate(preCropped, els, vp, sourceIsAlreadyCropped = true)
+      return CapturedSomFrame(annotated, vp)
+    }
+    val raw = captureRawFrame() ?: return CapturedSomFrame(null, vp)
+    val vpFresh = BioVision.computeOpticalZoomViewport(raw.width, raw.height, centerXNorm, centerYNorm, patchPx)
+    return CapturedSomFrame(annotate(raw, els, vpFresh, sourceIsAlreadyCropped = false), vpFresh)
   }
 
   /** Capture screenshot via FrameRing 96x60 ChangeGate and draw Set-of-Mark yellow badges matching `els`. */
@@ -821,25 +850,35 @@ class ControlService : AccessibilityService() {
     source: Bitmap,
     els: List<DiveElement>,
     viewport: SomViewport = computeSomViewport(source.width, source.height, els),
+    sourceIsAlreadyCropped: Boolean = false,
   ): Bitmap {
     val srcW = source.width.coerceAtLeast(1)
     val srcH = source.height.coerceAtLeast(1)
-    val cropLeft = viewport.cropLeft.coerceIn(0, (srcW - 1).coerceAtLeast(0))
-    val cropW = (if (viewport.cropWidth > 0) viewport.cropWidth else srcW).coerceIn(1, srcW - cropLeft)
-    val cropTop = viewport.cropTop.coerceIn(0, (srcH - 1).coerceAtLeast(0))
-    val cropH = viewport.cropHeight.coerceIn(1, srcH - cropTop)
+    val cropLeft = viewport.cropLeft.coerceAtLeast(0)
+    val cropW = if (sourceIsAlreadyCropped) srcW else (if (viewport.cropWidth > 0) viewport.cropWidth else srcW).coerceIn(1, (srcW - cropLeft).coerceAtLeast(1))
+    val cropTop = viewport.cropTop.coerceAtLeast(0)
+    val cropH = if (sourceIsAlreadyCropped) srcH else viewport.cropHeight.coerceIn(1, (srcH - cropTop).coerceAtLeast(1))
     val dstW = viewport.dstW.coerceAtLeast(1)
     val dstH = viewport.dstH.coerceAtLeast(1)
     val copy = try {
-      if (cropLeft == 0 && cropW == srcW && cropTop == 0 && cropH == srcH && dstW == srcW && dstH == srcH) {
+      if (sourceIsAlreadyCropped && dstW == srcW && dstH == srcH) {
+        if (source.isMutable) source else source.copy(Bitmap.Config.ARGB_8888, true)
+      } else if (!sourceIsAlreadyCropped && cropLeft == 0 && cropW == srcW && cropTop == 0 && cropH == srcH && dstW == srcW && dstH == srcH) {
         source.copy(Bitmap.Config.ARGB_8888, true)
       } else {
         val target = Bitmap.createBitmap(dstW, dstH, Bitmap.Config.ARGB_8888)
         val scaleCanvas = Canvas(target)
         val filterPaint = Paint(Paint.FILTER_BITMAP_FLAG)
+        val srcRect = if (sourceIsAlreadyCropped) {
+          Rect(0, 0, srcW, srcH)
+        } else {
+          val safeL = cropLeft.coerceIn(0, (srcW - 1).coerceAtLeast(0))
+          val safeT = cropTop.coerceIn(0, (srcH - 1).coerceAtLeast(0))
+          Rect(safeL, safeT, (safeL + cropW).coerceAtMost(srcW), (safeT + cropH).coerceAtMost(srcH))
+        }
         scaleCanvas.drawBitmap(
           source,
-          Rect(cropLeft, cropTop, cropLeft + cropW, cropTop + cropH),
+          srcRect,
           Rect(0, 0, dstW, dstH),
           filterPaint,
         )

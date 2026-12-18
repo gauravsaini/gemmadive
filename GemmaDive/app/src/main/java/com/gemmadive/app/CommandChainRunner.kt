@@ -693,6 +693,7 @@ object CommandChainRunner {
   }
 
   private suspend fun drainQueue(app: Context, taskId: Long) {
+    CoreScheduler.boostCurrentThreadRealtime()
     try {
       while (true) {
         val nextItem = queueState.poll() ?: break

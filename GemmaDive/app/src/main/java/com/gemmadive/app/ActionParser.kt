@@ -24,6 +24,7 @@ sealed interface DiveAction {
   data class LongPress(val index: Int) : DiveAction
   data class Share(val targetApp: String? = null) : DiveAction
   data class SearchQuery(val query: String) : DiveAction
+  data class Zoom(val index: Int? = null, val x: Double = 500.0, val y: Double = 500.0) : DiveAction
   data class Wait(val seconds: Double) : DiveAction
   data class Confirm(val what: String) : DiveAction
   data class Say(val text: String) : DiveAction
@@ -128,6 +129,14 @@ object ActionParser {
         val q = bare(rest)?.trim().orEmpty()
         if (q.isEmpty()) null else DiveAction.SearchQuery(q)
       }
+      "zoom", "zoom_in", "optical_zoom" -> {
+        tapPoint.matchEntire(rest)?.let {
+          DiveAction.Zoom(index = null, x = it.groupValues[1].toDouble(), y = it.groupValues[2].toDouble())
+        } ?: num.matchEntire(rest)?.let {
+          val n = it.groupValues[1].toIntOrNull() ?: return null
+          if (n < 1) null else DiveAction.Zoom(index = n)
+        }
+      }
       "open_app", "openapp", "launch_app" -> {
         val a = bare(rest)?.trim().orEmpty()
         if (a.isEmpty()) null else DiveAction.OpenApp(a)
@@ -181,7 +190,7 @@ object ActionParser {
     RegexOption.IGNORE_CASE,
   )
   private val eagerNumericCmd = Regex(
-    """^(?:tap|long_press|paste|clear)\s+[#\[<]?\d+[\]>]?[\s.;!)]""",
+    """^(?:tap|long_press|paste|clear|zoom)\s+[#\[<]?\d+[\]>]?[\s.;!)]""",
     RegexOption.IGNORE_CASE,
   )
   private val eagerSwipeCmd = Regex(

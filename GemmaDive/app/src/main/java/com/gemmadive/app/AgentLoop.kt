@@ -27,6 +27,7 @@ replace [number] "<text>"  replace all text in focused or numbered field
 long_press <number>     long-press a listed control
 share ["<app name>"]    share Scratchpad/link via Android Share or named app
 search "<query>"        tap search, type query, and submit in one step
+zoom <number|x y>       inspect tiny text or dense icons at 1:1 native optical zoom
 enter                   press the keyboard Enter/Search/Send action key
 back                    press Android Back
 recents                 open the Android Recents / app switcher
@@ -56,6 +57,7 @@ Emit every action you can decide from this screen, in order, then stop. Ignore a
 
 internal const val SYSTEM_TEXT_LANE = """Control an Android phone from listed controls and Installed apps. Reply with ONE action line only:
 tap <n> | type "<text>" | copy [n|otp|link|email|phone] | paste [n] | clear [n] | replace [n] "<text>" | search "<q>" | open_app "<app>" | home | back | recents | enter | swipe <up|down|left|right> | done "<ok>"
+Controls use id:label|Role@x,y (B=button E=edit S1/S0=switch L=link T=text *=match !=disabled).
 Use home to return to Home Screen, back to go back, open_app "<app>" to launch an app from Installed apps (exact device UI name). Any spoken language/script is valid; always output English keywords. Stay in-app for visible tabs/chats."""
 
 /**
@@ -241,26 +243,26 @@ class AgentLoop(
     h: Int,
     cropTop: Int = 0,
     cropHeight: Int = h,
+    compact: Boolean = false,
   ): String {
-    if (elements.isEmpty()) return "Elements: none"
-    val effW = w.coerceAtLeast(1)
-    val effCropH = cropHeight.takeIf { it > 0 } ?: h.coerceAtLeast(1)
-    return "Elements:\n" + elements.joinToString("\n") { el ->
-      val idTag = if (el.identifier.isNotEmpty() && !el.label.equals(el.identifier, true)) {
-        " [${el.identifier}]"
-      } else ""
-      val valTag = if (el.value.isNotEmpty()) " value=\"${el.value}\"" else ""
-      val roleTag = when {
-        el.editable -> " [text field]"
-        !el.actionable -> " [text]"
-        else -> ""
-      }
-      val stateTag = if (!el.enabled) " [disabled]" else ""
-      val matchTag = if (directTargets.any { it.index == el.index }) " [matches instruction]" else ""
-      val nx = (el.cx * 1000 / effW).coerceIn(0, 1000)
-      val ny = (((el.cy - cropTop).coerceIn(0, effCropH)) * 1000 / effCropH).coerceIn(0, 1000)
-      "${el.index} ${el.kind} \"${el.label}\"$idTag at $nx,$ny$valTag$roleTag$stateTag$matchTag"
+    if (compact) {
+      return PromptTelemetry.renderCompactListing(
+        elements = elements,
+        directTargets = directTargets,
+        w = w,
+        h = h,
+        cropTop = cropTop,
+        cropHeight = cropHeight,
+      )
     }
+    return PromptTelemetry.renderLegacyVerboseListing(
+      elements = elements,
+      directTargets = directTargets,
+      w = w,
+      h = h,
+      cropTop = cropTop,
+      cropHeight = cropHeight,
+    )
   }
 
   private fun buildUserPrompt(
@@ -293,37 +295,44 @@ class AgentLoop(
     val clearTextLane = textLane && (directTargets.isNotEmpty() || engramGate >= UiEngram.GATE_CLEAR_TEXT_LANE)
     val uiLang = java.util.Locale.getDefault().displayLanguage.ifBlank { "English" }
     append("Instruction: $effective\n")
-    append("You are in: $where (Device UI language: $uiLang)\n")
+    append("App: $where ($uiLang)\n")
     if (installedAppsCsv.isNotEmpty()) {
       append("Installed apps: $installedAppsCsv\n")
     }
     if (directTargets.isNotEmpty()) {
-      append("Direct visible target: ")
-      directTargets.take(3).forEach {
-        val nx = (it.cx * 1000 / effW).coerceIn(0, 1000)
-        val ny = (((it.cy - cropTop).coerceIn(0, effCropH)) * 1000 / effCropH).coerceIn(0, 1000)
-        append("#${it.index} \"${it.label}\" at $nx,$ny ")
+      if (textLane) {
+        append("Target: ")
+        directTargets.take(3).forEach { append("#${it.index} \"${it.label}\"* ") }
+        append("-> tap ${directTargets.first().index}\n")
+      } else {
+        append("Direct visible target: ")
+        directTargets.take(3).forEach {
+          val nx = (it.cx * 1000 / effW).coerceIn(0, 1000)
+          val ny = (((it.cy - cropTop).coerceIn(0, effCropH)) * 1000 / effCropH).coerceIn(0, 1000)
+          append("#${it.index} \"${it.label}\" at $nx,$ny ")
+        }
+        append("\u2014 emit tap ${directTargets.first().index} directly; do not open search first.\n")
       }
-      append("\u2014 emit tap ${directTargets.first().index} directly; do not open search first.\n")
     } else if (alreadyTapped.isNotEmpty()) {
       append("Targets already tapped: ${alreadyTapped.joinToString(", ")} \u2014 if no further step remains in the instruction, emit done immediately.\n")
     }
     if (engramHint.isNotEmpty() && engramGate >= 0.25f) {
-      append("UI-Engram memory hint (${(engramGate * 100).toInt()}%): $engramHint \u2014 prefer this if it advances the instruction.\n")
+      append("Engram(${(engramGate * 100).toInt()}%): $engramHint\n")
     }
-    if (permanenceNote.isNotEmpty()) append("Visual memory (recent screen): $permanenceNote\n")
-    if (cropMode != BioVision.CropMode.FULL_OVERVIEW) append("Foveated crop: ${cropMode.name.lowercase()} (sharp target zone only)\n")
+    if (permanenceNote.isNotEmpty()) append("Visual memory: $permanenceNote\n")
+    if (cropMode != BioVision.CropMode.FULL_OVERVIEW) {
+      val modeDetail = if (cropMode == BioVision.CropMode.OPTICAL_ZOOM_1TO1) "1:1 native optical zoom" else "sharp target zone"
+      append("Crop: ${cropMode.name.lowercase()} ($modeDetail)\n")
+    }
     if (note.isNotEmpty()) append("$note\n")
-    val ultraCompactText = textLane && history.isEmpty() && focusedField == null && installedAppsCsv.isNotEmpty()
-    if (!ultraCompactText) {
-      if (history.isEmpty()) append("Steps already taken: none\n")
-      else {
-        append("Steps already taken:\n")
-        val historyCap = if (clearTextLane) 4 else 24
-        val shown = if (history.size > historyCap) history.takeLast(historyCap) else history
-        if (shown.size < history.size) append("\u2026 ${history.size - shown.size} earlier steps omitted\n")
-        shown.forEach { append("$it\n") }
-      }
+    if (history.isNotEmpty()) {
+      append("Done:\n")
+      val historyCap = if (clearTextLane) 4 else if (textLane) 8 else 24
+      val shown = if (history.size > historyCap) history.takeLast(historyCap) else history
+      if (shown.size < history.size) append("\u2026 ${history.size - shown.size} earlier steps omitted\n")
+      shown.forEach { append("$it\n") }
+    } else if (!textLane) {
+      append("Steps already taken: none\n")
     }
     if (focusedField != null) {
       val fv = focusedField.value
@@ -342,19 +351,17 @@ class AgentLoop(
         )
       }
     }
-    if (!ultraCompactText) {
-      if (textLane) {
-        append("Note: fast text-only turn (no screenshot needed); use tap <number>, type, or enter from the listed controls.\n")
-      } else if (!hasScreenshot) {
+    if (!textLane) {
+      if (!hasScreenshot) {
         append("Note: no screenshot for this screen (secure window). Work from the element list only; prefer tap <number> or tap_text with exact labels.\n")
       }
       append("Screen: ${effW}x${effCropH}px, positions 0-1000 across and down\n")
     }
     if (delta != null && delta.useDelta) {
-      append("Incremental UI update (${delta.unchangedCount} controls unchanged, ${delta.removedCount} removed; showing ${delta.deltaElements.size} changed/focused):\n")
-      append(renderListing(delta.deltaElements, directTargets, effW, h, cropTop = cropTop, cropHeight = effCropH))
+      append("Delta (${delta.unchangedCount} unchanged, ${delta.removedCount} removed; ${delta.deltaElements.size} active):\n")
+      append(renderListing(delta.deltaElements, directTargets, effW, h, cropTop = cropTop, cropHeight = effCropH, compact = textLane))
     } else {
-      append(renderListing(elements, directTargets, effW, h, cropTop = cropTop, cropHeight = effCropH))
+      append(renderListing(elements, directTargets, effW, h, cropTop = cropTop, cropHeight = effCropH, compact = textLane))
     }
   }
 
@@ -818,6 +825,8 @@ class AgentLoop(
       var somCropHeight = 0
       var somCropLeft = 0
       var somCropWidth = 0
+      var pendingOpticalZoomCenter: Pair<Double, Double>? = null
+      var lastOpticalZoomSig = ""
 
       suspend fun executeSingleAction(
         a: DiveAction,
@@ -843,6 +852,7 @@ class AgentLoop(
           is DiveAction.LongPress -> "long_press:${a.index}"
           is DiveAction.Share -> "share:${a.targetApp.orEmpty()}"
           is DiveAction.SearchQuery -> "search:${a.query.lowercase()}"
+          is DiveAction.Zoom -> "zoom:${a.index ?: "${a.x.toInt() / 80},${a.y.toInt() / 80}"}"
           DiveAction.Enter -> "enter"
           DiveAction.Home -> "home"
           DiveAction.Back -> "back"
@@ -1105,6 +1115,35 @@ class AgentLoop(
               if (ok) lastTyped = a.query
               StepOutcome(ok, ok, false, 2, null)
             }
+            is DiveAction.Zoom -> {
+              val effW = w.coerceAtLeast(1)
+              val effH = h.coerceAtLeast(1)
+              val targetEl = a.index?.let { idx -> els.firstOrNull { it.index == idx } }
+              val (zx, zy) = if (targetEl != null) {
+                ((targetEl.cx * 1000.0 / effW).coerceIn(0.0, 1000.0)) to
+                  ((targetEl.cy * 1000.0 / effH).coerceIn(0.0, 1000.0))
+              } else {
+                val effCropH = somCropHeight.takeIf { it > 0 } ?: effH
+                val effCropW = somCropWidth.takeIf { it > 0 } ?: effW
+                val (px, py) = ControlService.unprojectSomPoint(
+                  normX = a.x,
+                  normY = a.y,
+                  fullW = effW,
+                  fullH = effH,
+                  cropTop = somCropTop,
+                  cropHeight = effCropH,
+                  cropLeft = somCropLeft,
+                  cropWidth = effCropW,
+                )
+                ((px * 1000.0 / effW).coerceIn(0.0, 1000.0)) to
+                  ((py * 1000.0 / effH).coerceIn(0.0, 1000.0))
+              }
+              pendingOpticalZoomCenter = zx to zy
+              failedHere.add(key)
+              history.add("zoom ${a.index ?: "${zx.toInt()},${zy.toInt()}"} -> 1:1 native optical crop ready")
+              log(history.last())
+              StepOutcome(true, false, false, 2, targetEl)
+            }
             is DiveAction.OpenApp -> {
               log("requesting open_app: ${a.app}")
               if (!confirmOpen(a.app)) {
@@ -1287,8 +1326,9 @@ class AgentLoop(
           control.installedAppLabelsCsv(55)
         } else ""
 
-        if (!hasL1Candidate && !shortMultilingualTextCandidate) {
+        if (!hasL1Candidate && !shortMultilingualTextCandidate && pendingOpticalZoomCenter == null) {
           val shotOverlapStart = SystemClock.elapsedRealtimeNanos()
+          val scoutStage1 = calls == 0 && repeats == 0
           overlappedShotFrame = coroutineScope {
             val rawShotJob: Deferred<Bitmap?> = async(Dispatchers.IO) {
               control.captureRawFrame(batchBeforeSig)
@@ -1318,7 +1358,7 @@ class AgentLoop(
             )
             val raw = rawShotJob.await()
             kvPrepJob.await()
-            if (raw != null) control.annotateWithViewport(raw, els)
+            if (raw != null) control.annotateWithViewport(raw, els, targetCandidates = directTargets, preferScout = scoutStage1)
             else ControlService.CapturedSomFrame(null, ControlService.computeSomViewport(baseW, baseH, els))
           }
           perf.addObserve(elapsedMs(shotOverlapStart))
@@ -1652,7 +1692,7 @@ class AgentLoop(
           log("text-lane made no UI progress \u2014 escalating to vision")
         }
 
-        // ---------------- LANE C: OVERLAPPED 576p/720p CROPPED SET-OF-MARK VISION VLM ----------------
+        // ---------------- LANE C: 2-STAGE OPTICAL ZOOM + COARSE-TO-FINE SET-OF-MARK VISION VLM ----------------
         val w = baseW
         val h = baseH
         val curNote = note
@@ -1667,6 +1707,8 @@ class AgentLoop(
           directTargets = directTargets,
           convEpoch = activeEngine.currentWorkEpoch,
         )
+        val requestedZoom = pendingOpticalZoomCenter
+        pendingOpticalZoomCenter = null
         val preferredVp = BioVision.selectFoveatedViewport(
           srcW = w,
           srcH = h,
@@ -1674,8 +1716,51 @@ class AgentLoop(
           changedBoxNorm = FrameRing.lastChangedBox,
           modalBoundsPx = control.activeModalBoundsPx(),
           unlabeledElements = twoStream.unlabeledElements,
+          targetCandidates = directTargets,
+          preferScout = (calls == 0 && repeats == 0),
         )
-        if (overlappedShotFrame != null) {
+        if (requestedZoom != null) {
+          val zoomStart = SystemClock.elapsedRealtimeNanos()
+          lastOpticalZoomSig = batchBeforeSig
+          somFrame = coroutineScope {
+            val kvPrepJob = async(Dispatchers.IO) {
+              try { activeEngine.prepareWorkSlot(SYSTEM) } catch (_: Exception) {}
+            }
+            val zoomed = control.annotateOpticalZoomFromRaw(els, requestedZoom.first, requestedZoom.second)
+            kvPrepJob.await()
+            zoomed
+          }
+          perf.addObserve(elapsedMs(zoomStart))
+          val shot = somFrame.bitmap
+          somCropTop = if (shot != null) somFrame.viewport.cropTop else 0
+          somCropHeight = if (shot != null) somFrame.viewport.cropHeight else h
+          somCropLeft = if (shot != null) somFrame.viewport.cropLeft else 0
+          somCropWidth = if (shot != null && somFrame.viewport.cropWidth > 0) somFrame.viewport.cropWidth else w
+          user = buildUserPrompt(
+            effective = effective,
+            where = where,
+            directTargets = directTargets,
+            alreadyTapped = alreadyTapped,
+            note = curNote,
+            history = history,
+            focusedField = focusedField,
+            sendGoal = sendGoal,
+            hasScreenshot = shot != null,
+            engramHint = decision.priorHint,
+            engramGate = decision.gate,
+            elements = els,
+            w = w,
+            h = h,
+            textLane = false,
+            cropTop = somCropTop,
+            cropHeight = somCropHeight,
+            cropLeft = somCropLeft,
+            cropWidth = somCropWidth,
+            installedAppsCsv = installedAppsForPrompt,
+            delta = visionDelta,
+            cropMode = somFrame.viewport.mode,
+          )
+        } else if (overlappedShotFrame != null) {
           somFrame = overlappedShotFrame
           val shot = somFrame.bitmap
           somCropTop = if (shot != null) somFrame.viewport.cropTop else 0
@@ -1864,10 +1949,25 @@ class AgentLoop(
           return
         }
 
+        // Stage-2 Optical Zoom continuation: if model requested `zoom`, immediately loop with 1:1 native crop!
+        if (pendingOpticalZoomCenter != null) {
+          continue
+        }
+
         val sig = parsed.joinToString("|") { it.toString() }
         repeats = if (sig == lastSig) repeats + 1 else 0
         lastSig = sig
         if (parsed.isEmpty()) {
+          if (somFrame.viewport.mode == BioVision.CropMode.SCOUT_OVERVIEW &&
+            lastOpticalZoomSig != batchBeforeSig &&
+            FrameRing.hasFreshOpticalRaw()
+          ) {
+            pendingOpticalZoomCenter = BioVision.suggestOpticalZoomCenter(
+              w, h, els, FrameRing.lastChangedBox, twoStream.unlabeledElements,
+            )
+            log("scout overview unclear \u2014 escalating to Stage-2 1:1 native Optical Zoom")
+            continue
+          }
           perf.addNoAction()
           log("no actions parsed; stopping. reply was: " + reply.take(300))
           return
@@ -1909,6 +2009,15 @@ class AgentLoop(
                 else -> ""
               }
               if (deadKey.isNotEmpty()) failedHere.add(deadKey)
+            }
+            if (somFrame.viewport.mode == BioVision.CropMode.SCOUT_OVERVIEW &&
+              lastOpticalZoomSig != batchBeforeSig &&
+              FrameRing.hasFreshOpticalRaw()
+            ) {
+              pendingOpticalZoomCenter = BioVision.suggestOpticalZoomCenter(
+                w, h, els, FrameRing.lastChangedBox, twoStream.unlabeledElements,
+              )
+              log("scout tap made no UI progress \u2014 retrying with Stage-2 1:1 native Optical Zoom")
             }
           }
         } else {
