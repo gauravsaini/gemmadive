@@ -5,23 +5,54 @@ import android.os.SystemClock
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
 import kotlin.math.max
+import kotlin.math.min
 
 /**
- * Latest-Frame Selection + 96x60 Grayscale ChangeGate:
- * - Tracks monotonic `frameSeq` and `uiEpoch` (`invalidateOnUiChange()`).
- * - Drops stale in-flight screenshots whose `captureEpoch != uiEpoch` so the VLM never acts
- *   on a superseded frame after a tap/scroll/app switch.
- * - Computes 96x60 luma diff (0..100%) to detect visual movement (including WebViews/canvases).
- * - Adaptively reuses the latest unannotated Bitmap for 450ms (or 900ms when ChangeGate
- *   confirms a static screen) to stay well under Android's `takeScreenshot` rate limiter.
+ * Latest-Frame Selection + 96x60 Change-Only Bounding Box + Optical Motion Flow:
+ * - Tracks monotonic `frameSeq` and `uiEpoch` (`invalidateOnUiChange()`), dropping stale
+ *   in-flight screenshots if the screen mutated during `takeScreenshot()`.
+ * - Computes 96x60 luma diff (`lastVisualDiffPct`) AND the tight normalized bounding box
+ *   of changed pixels (`lastChangedBox`) for Change-Only Foveated Vision crops.
+ * - Estimates cheap 2D shift vector (`lastMotionFlow`: `STATIC`, `SCROLLED_UP`, `SCROLLED_DOWN`,
+ *   `SLID_LEFT`, `SLID_RIGHT`, `SCENE_CUT`) in <0.15ms so scroll-to-edge stops immediately at
+ *   list boundaries and the agent knows motion direction without re-reading text.
  */
 object FrameRing {
-  private const val THUMB_W = 96
-  private const val THUMB_H = 60
+  const val THUMB_W = 96
+  const val THUMB_H = 60
   private const val FRESH_MS = 450L
   private const val STATIC_FRESH_MS = 900L
   /** Mean pixel luma delta >= 1.8% counts as a genuine visual change on screen. */
   const val CHANGE_THRESHOLD_PCT = 1.8f
+  /** Per-pixel luma delta >= 14/255 (~5.5%) marks an event-driven changed pixel. */
+  const val PIXEL_CHANGE_THRESHOLD = 14
+
+  data class NormalizedBox(
+    val left: Float,
+    val top: Float,
+    val right: Float,
+    val bottom: Float,
+  ) {
+    val width: Float get() = (right - left).coerceIn(0f, 1f)
+    val height: Float get() = (bottom - top).coerceIn(0f, 1f)
+    val areaRatio: Float get() = (width * height).coerceIn(0f, 1f)
+  }
+
+  enum class MotionDirection {
+    STATIC,
+    SCROLLED_UP,
+    SCROLLED_DOWN,
+    SLID_LEFT,
+    SLID_RIGHT,
+    SCENE_CUT,
+  }
+
+  data class MotionFlow(
+    val dx: Int,
+    val dy: Int,
+    val direction: MotionDirection,
+    val matchErrorPct: Float,
+  )
 
   data class RingEntry(
     val seq: Long,
@@ -31,6 +62,8 @@ object FrameRing {
     val uiSig: String,
     val capturedAtElapsed: Long,
     val diffFromPrevPct: Float,
+    val changedBox: NormalizedBox?,
+    val motionFlow: MotionFlow,
   )
 
   internal var clockMs: () -> Long = { SystemClock.elapsedRealtime() }
@@ -42,6 +75,10 @@ object FrameRing {
 
   private var latest: RingEntry? = null
   @Volatile var lastVisualDiffPct: Float = 100f
+    private set
+  @Volatile var lastChangedBox: NormalizedBox? = null
+    private set
+  @Volatile var lastMotionFlow: MotionFlow = MotionFlow(0, 0, MotionDirection.SCENE_CUT, 100f)
     private set
 
   val currentEpoch: Long
@@ -87,13 +124,17 @@ object FrameRing {
     return pushAndClone(raw, uiSig, captureEpoch)
   }
 
-  /** Record a fresh raw frame, compute 96x60 ChangeGate delta, and return the frame to annotate. */
+  /** Record a fresh raw frame, compute ChangeGate diff, changed bbox, and 2D motion flow. */
   fun pushAndClone(raw: Bitmap, uiSig: String, captureEpoch: Long = epochCounter.get()): Bitmap {
     val luma = computeLuma96x60(raw)
     synchronized(lock) {
       val prev = latest
       val diff = if (prev != null) meanAbsDiffPct(prev.luma, luma) else 100f
+      val changedBox = if (prev != null) computeChangedBox(prev.luma, luma) else null
+      val flow = if (prev != null) estimateMotionFlow(prev.luma, luma) else MotionFlow(0, 0, MotionDirection.SCENE_CUT, 100f)
       lastVisualDiffPct = diff
+      lastChangedBox = changedBox
+      lastMotionFlow = flow
       val stored = try {
         raw.copy(Bitmap.Config.ARGB_8888, false)
       } catch (_: Exception) {
@@ -109,10 +150,136 @@ object FrameRing {
           uiSig = uiSig,
           capturedAtElapsed = clockMs(),
           diffFromPrevPct = diff,
+          changedBox = changedBox,
+          motionFlow = flow,
         )
       }
     }
     return raw
+  }
+
+  /**
+   * Principle 2 (Change-Only Vision):
+   * Compute tight normalized bounding box [0..1] of pixels whose luma changed by >= 14/255.
+   * Returns `null` when fewer than 8 pixels changed (noise floor).
+   */
+  fun computeChangedBox(
+    prev: ByteArray,
+    curr: ByteArray,
+    w: Int = THUMB_W,
+    h: Int = THUMB_H,
+  ): NormalizedBox? {
+    if (prev.size != w * h || curr.size != w * h) return null
+    var minX = w
+    var minY = h
+    var maxX = -1
+    var maxY = -1
+    var count = 0
+    for (y in 0 until h) {
+      val row = y * w
+      for (x in 0 until w) {
+        val d = abs((prev[row + x].toInt() and 0xFF) - (curr[row + x].toInt() and 0xFF))
+        if (d >= PIXEL_CHANGE_THRESHOLD) {
+          count++
+          if (x < minX) minX = x
+          if (x > maxX) maxX = x
+          if (y < minY) minY = y
+          if (y > maxY) maxY = y
+        }
+      }
+    }
+    if (count < 8 || maxX < minX || maxY < minY) return null
+    return NormalizedBox(
+      left = minX.toFloat() / w.toFloat(),
+      top = minY.toFloat() / h.toFloat(),
+      right = (maxX + 1).toFloat() / w.toFloat(),
+      bottom = (maxY + 1).toFloat() / h.toFloat(),
+    )
+  }
+
+  /**
+   * Principle 6 (Motion & Flow Cues):
+   * Cheap 1D vertical + horizontal shift search on the center 64x36 region of the 96x60 luma grid.
+   * Distinguishes `STATIC` (scroll hit bottom/top), `SCROLLED_UP`/`SCROLLED_DOWN`,
+   * `SLID_LEFT`/`SLID_RIGHT`, and `SCENE_CUT` in <0.15ms CPU time.
+   */
+  fun estimateMotionFlow(
+    prev: ByteArray,
+    curr: ByteArray,
+    w: Int = THUMB_W,
+    h: Int = THUMB_H,
+  ): MotionFlow {
+    if (prev.size != w * h || curr.size != w * h) {
+      return MotionFlow(0, 0, MotionDirection.SCENE_CUT, 100f)
+    }
+    val marginX = 16
+    val marginY = 12
+    val x0 = marginX
+    val x1 = w - marginX
+    val y0 = marginY
+    val y1 = h - marginY
+    val count = ((x1 - x0) * (y1 - y0)).coerceAtLeast(1)
+
+    fun shiftErrorPct(dx: Int, dy: Int): Float {
+      var sum = 0L
+      for (y in y0 until y1) {
+        val pRow = y * w
+        val cRow = (y + dy) * w
+        for (x in x0 until x1) {
+          val pv = prev[pRow + x].toInt() and 0xFF
+          val cv = curr[cRow + x + dx].toInt() and 0xFF
+          sum += abs(pv - cv)
+        }
+      }
+      return ((sum.toDouble() / (count * 255.0)) * 100.0).toFloat()
+    }
+
+    val zeroErr = shiftErrorPct(0, 0)
+    if (zeroErr < CHANGE_THRESHOLD_PCT) {
+      return MotionFlow(0, 0, MotionDirection.STATIC, zeroErr)
+    }
+
+    var bestDx = 0
+    var bestDy = 0
+    var bestErr = zeroErr
+
+    // Vertical scroll shifts (dy < 0 means content moved UP, i.e. user scrolled down)
+    val yShifts = intArrayOf(-12, -10, -8, -6, -4, -2, 2, 4, 6, 8, 10, 12)
+    for (dy in yShifts) {
+      val err = shiftErrorPct(0, dy)
+      if (err < bestErr) {
+        bestErr = err
+        bestDx = 0
+        bestDy = dy
+      }
+    }
+
+    // Horizontal tab/carousel slide shifts
+    val xShifts = intArrayOf(-14, -10, -6, -3, 3, 6, 10, 14)
+    for (dx in xShifts) {
+      val err = shiftErrorPct(dx, 0)
+      if (err < bestErr) {
+        bestErr = err
+        bestDx = dx
+        bestDy = 0
+      }
+    }
+
+    // Require at least 25% error reduction over zero-shift to classify as coherent motion flow.
+    val coherent = (bestDx != 0 || bestDy != 0) && bestErr <= zeroErr * 0.75f
+    val dir = when {
+      !coherent -> MotionDirection.SCENE_CUT
+      bestDy < 0 -> MotionDirection.SCROLLED_UP
+      bestDy > 0 -> MotionDirection.SCROLLED_DOWN
+      bestDx < 0 -> MotionDirection.SLID_LEFT
+      else -> MotionDirection.SLID_RIGHT
+    }
+    return MotionFlow(
+      dx = if (coherent) bestDx else 0,
+      dy = if (coherent) bestDy else 0,
+      direction = dir,
+      matchErrorPct = bestErr,
+    )
   }
 
   /** Pure metadata test helper for JVM unit tests without Android Bitmap graphics allocation. */
@@ -122,6 +289,8 @@ object FrameRing {
     try { latest?.bitmap?.recycle() } catch (_: Exception) {}
     latest = null
     lastVisualDiffPct = 100f
+    lastChangedBox = null
+    lastMotionFlow = MotionFlow(0, 0, MotionDirection.SCENE_CUT, 100f)
     staleDropCounter.set(0L)
   }
 

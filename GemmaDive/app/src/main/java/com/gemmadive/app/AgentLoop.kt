@@ -281,8 +281,12 @@ class AgentLoop(
     textLane: Boolean,
     cropTop: Int = 0,
     cropHeight: Int = h,
+    cropLeft: Int = 0,
+    cropWidth: Int = w,
     installedAppsCsv: String = "",
     delta: IncrementalContextTracker.ContextDelta? = null,
+    cropMode: BioVision.CropMode = BioVision.CropMode.FULL_OVERVIEW,
+    permanenceNote: String = "",
   ): String = buildString {
     val effW = w.coerceAtLeast(1)
     val effCropH = cropHeight.takeIf { it > 0 } ?: h.coerceAtLeast(1)
@@ -307,6 +311,8 @@ class AgentLoop(
     if (engramHint.isNotEmpty() && engramGate >= 0.25f) {
       append("UI-Engram memory hint (${(engramGate * 100).toInt()}%): $engramHint \u2014 prefer this if it advances the instruction.\n")
     }
+    if (permanenceNote.isNotEmpty()) append("Visual memory (recent screen): $permanenceNote\n")
+    if (cropMode != BioVision.CropMode.FULL_OVERVIEW) append("Foveated crop: ${cropMode.name.lowercase()} (sharp target zone only)\n")
     if (note.isNotEmpty()) append("$note\n")
     val ultraCompactText = textLane && history.isEmpty() && focusedField == null && installedAppsCsv.isNotEmpty()
     if (!ultraCompactText) {
@@ -810,6 +816,8 @@ class AgentLoop(
       var prevUiSig: String? = null
       var somCropTop = 0
       var somCropHeight = 0
+      var somCropLeft = 0
+      var somCropWidth = 0
 
       suspend fun executeSingleAction(
         a: DiveAction,
@@ -931,6 +939,7 @@ class AgentLoop(
                 cropHeight = effCropH,
               )
               tapRisky(near)?.let { warnRiskyGo(it, history) }
+              val effCropW = somCropWidth.takeIf { it > 0 } ?: w
               val (tapX, tapY) = ControlService.unprojectSomPoint(
                 normX = a.x,
                 normY = a.y,
@@ -938,6 +947,8 @@ class AgentLoop(
                 fullH = h,
                 cropTop = somCropTop,
                 cropHeight = effCropH,
+                cropLeft = somCropLeft,
+                cropWidth = effCropW,
               )
               val ok = control.tap(tapX, tapY)
               actions++
@@ -1237,6 +1248,8 @@ class AgentLoop(
 
         somCropTop = 0
         somCropHeight = baseH
+        somCropLeft = 0
+        somCropWidth = baseW
         val pkg = control.foregroundPackage().orEmpty()
         val batchBeforeSig = control.uiSignature()
         val failedHere = failedByScreen.getOrPut(batchBeforeSig) { mutableSetOf() }
@@ -1466,8 +1479,13 @@ class AgentLoop(
           log("engram reflex stalled \u2014 escalating to vision")
         }
 
-        // ---------------- LANE B: UI-ENGRAM + UNIVERSAL MULTILINGUAL TEXT-ONLY GEMMA (No Vision ViT) ----------------
-        val tryLaneB = (decision.lane == EngramLane.TEXT_LLM || (decision.lane == EngramLane.VISION_VLM && shortMultilingualTextCandidate)) &&
+        // Principle 4 (Two-Stream Vision) + Principle 5 (Visual Permanence): skip Vision ViT when all controls are labeled or screen was just seen.
+        val twoStream = BioVision.classifyTwoStream(els, isBrowser, directTargets)
+        val permanenceHit = VisualPermanenceCache.recallIfFresh(pkg, decision.context.screenHash)
+        val bioSkipVision = twoStream.canSkipVisionWhat || permanenceHit != null
+
+        // ---------------- LANE B: UI-ENGRAM + UNIVERSAL MULTILINGUAL + TWO-STREAM TEXT-ONLY GEMMA ----------------
+        val tryLaneB = (decision.lane == EngramLane.TEXT_LLM || (decision.lane == EngramLane.VISION_VLM && (shortMultilingualTextCandidate || bioSkipVision))) &&
           repeats == 0 &&
           note.isEmpty() &&
           calls < 12 &&
@@ -1511,6 +1529,7 @@ class AgentLoop(
             textLane = true,
             installedAppsCsv = installedAppsForPrompt,
             delta = textDelta,
+            permanenceNote = permanenceHit?.summary.orEmpty(),
           )
           calls++
           perf.mode = "hybrid"
@@ -1643,11 +1662,21 @@ class AgentLoop(
           directTargets = directTargets,
           convEpoch = activeEngine.currentWorkEpoch,
         )
+        val preferredVp = BioVision.selectFoveatedViewport(
+          srcW = w,
+          srcH = h,
+          elements = els,
+          changedBoxNorm = FrameRing.lastChangedBox,
+          modalBoundsPx = control.activeModalBoundsPx(),
+          unlabeledElements = twoStream.unlabeledElements,
+        )
         if (overlappedShotFrame != null) {
           somFrame = overlappedShotFrame
           val shot = somFrame.bitmap
           somCropTop = if (shot != null) somFrame.viewport.cropTop else 0
           somCropHeight = if (shot != null) somFrame.viewport.cropHeight else h
+          somCropLeft = if (shot != null) somFrame.viewport.cropLeft else 0
+          somCropWidth = if (shot != null && somFrame.viewport.cropWidth > 0) somFrame.viewport.cropWidth else w
           user = buildUserPrompt(
             effective = effective,
             where = where,
@@ -1666,11 +1695,14 @@ class AgentLoop(
             textLane = false,
             cropTop = somCropTop,
             cropHeight = somCropHeight,
+            cropLeft = somCropLeft,
+            cropWidth = somCropWidth,
             delta = visionDelta,
+            cropMode = somFrame.viewport.mode,
           )
         } else {
           val shotStart = SystemClock.elapsedRealtimeNanos()
-          val expectedVp = ControlService.computeSomViewport(w, h, els)
+          val expectedVp = preferredVp
           var builtPrompt = ""
           somFrame = coroutineScope {
             val rawShotJob: Deferred<Bitmap?> = async(Dispatchers.IO) {
@@ -1697,17 +1729,22 @@ class AgentLoop(
               textLane = false,
               cropTop = expectedVp.cropTop,
               cropHeight = expectedVp.cropHeight,
+              cropLeft = expectedVp.cropLeft,
+              cropWidth = if (expectedVp.cropWidth > 0) expectedVp.cropWidth else w,
               delta = visionDelta,
+              cropMode = expectedVp.mode,
             )
             val raw = rawShotJob.await()
             kvPrepJob.await()
-            if (raw != null) control.annotateWithViewport(raw, els)
+            if (raw != null) control.annotateWithViewport(raw, els, expectedVp)
             else ControlService.CapturedSomFrame(null, expectedVp)
           }
           perf.addObserve(elapsedMs(shotStart))
           val shot = somFrame.bitmap
           somCropTop = if (shot != null) somFrame.viewport.cropTop else 0
           somCropHeight = if (shot != null) somFrame.viewport.cropHeight else h
+          somCropLeft = if (shot != null) somFrame.viewport.cropLeft else 0
+          somCropWidth = if (shot != null && somFrame.viewport.cropWidth > 0) somFrame.viewport.cropWidth else w
           user = if (shot != null) {
             builtPrompt
           } else {
@@ -1802,6 +1839,9 @@ class AgentLoop(
         }
 
         Log.d(TAG, "reply: " + reply.replace('\n', ' ').take(300))
+        // Principle 5 (Visual Permanence): remember this screen's visual context for 12s across transient overlays.
+        val permSummary = "$where (${els.size} controls); last vision reply: ${reply.replace('\n', ' ').take(90)}"
+        VisualPermanenceCache.remember(pkg, decision.context.screenHash, permSummary, els.size)
         if (completed) {
           val fa = firstAction
           if (fa != null) {

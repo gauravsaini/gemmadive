@@ -415,6 +415,9 @@ class ControlService : AccessibilityService() {
     val cropHeight: Int,
     val dstW: Int,
     val dstH: Int,
+    val cropLeft: Int = 0,
+    val cropWidth: Int = 0,
+    val mode: BioVision.CropMode = BioVision.CropMode.FULL_OVERVIEW,
   )
 
   data class CapturedSomFrame(
@@ -470,9 +473,32 @@ class ControlService : AccessibilityService() {
     }
   }
 
-  /** Crop dead status/nav margins, downscale to 576p/720p, and draw crisp Set-of-Mark badges. */
-  fun annotateWithViewport(raw: Bitmap, els: List<DiveElement>): CapturedSomFrame {
-    val vp = computeSomViewport(raw.width, raw.height, els)
+  /** Returns [left, top, right, bottom] when the active window is a modal dialog or bottom sheet. */
+  fun activeModalBoundsPx(): IntArray? {
+    val root = rootInActiveWindow ?: return null
+    val pkg = root.packageName?.toString()
+    if (pkg == packageName) return null
+    val r = Rect()
+    root.getBoundsInScreen(r)
+    return if (BioVision.isModalWindowBounds(r.left, r.top, r.right, r.bottom, screenWidth, screenHeight)) {
+      intArrayOf(r.left, r.top, r.right, r.bottom)
+    } else null
+  }
+
+  /** Crop dead margins or foveated ROI, downscale to 576p/720p, and draw Set-of-Mark badges. */
+  fun annotateWithViewport(
+    raw: Bitmap,
+    els: List<DiveElement>,
+    preferredViewport: SomViewport? = null,
+  ): CapturedSomFrame {
+    val vp = preferredViewport ?: BioVision.selectFoveatedViewport(
+      srcW = raw.width,
+      srcH = raw.height,
+      elements = els,
+      changedBoxNorm = FrameRing.lastChangedBox,
+      modalBoundsPx = activeModalBoundsPx(),
+      unlabeledElements = els.filter { it.actionable && it.enabled && it.label.isBlank() },
+    )
     val annotated = annotate(raw, els, vp)
     return CapturedSomFrame(annotated, vp)
   }
@@ -627,12 +653,20 @@ class ControlService : AccessibilityService() {
       if (id >= 0 && !seen.add(id)) return
       roots.add(node)
     }
+    var activeIsModal = false
     rootInActiveWindow?.let { active ->
       val activePkg = active.packageName?.toString()
       val type = if (activePkg == "com.android.systemui") AccessibilityWindowInfo.TYPE_SYSTEM
       else AccessibilityWindowInfo.TYPE_APPLICATION
       add(active, type)
+      if (roots.isNotEmpty()) {
+        val r = Rect()
+        active.getBoundsInScreen(r)
+        activeIsModal = BioVision.isModalWindowBounds(r.left, r.top, r.right, r.bottom, screenWidth, screenHeight)
+      }
     }
+    // Principle 3 (Figure-Ground Separation): when a modal dialog/sheet is open, drop background windows.
+    if (activeIsModal) return roots
     try {
       for (window in windows) {
         if (window.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD) continue
@@ -790,12 +824,14 @@ class ControlService : AccessibilityService() {
   ): Bitmap {
     val srcW = source.width.coerceAtLeast(1)
     val srcH = source.height.coerceAtLeast(1)
+    val cropLeft = viewport.cropLeft.coerceIn(0, (srcW - 1).coerceAtLeast(0))
+    val cropW = (if (viewport.cropWidth > 0) viewport.cropWidth else srcW).coerceIn(1, srcW - cropLeft)
     val cropTop = viewport.cropTop.coerceIn(0, (srcH - 1).coerceAtLeast(0))
     val cropH = viewport.cropHeight.coerceIn(1, srcH - cropTop)
     val dstW = viewport.dstW.coerceAtLeast(1)
     val dstH = viewport.dstH.coerceAtLeast(1)
     val copy = try {
-      if (cropTop == 0 && cropH == srcH && dstW == srcW && dstH == srcH) {
+      if (cropLeft == 0 && cropW == srcW && cropTop == 0 && cropH == srcH && dstW == srcW && dstH == srcH) {
         source.copy(Bitmap.Config.ARGB_8888, true)
       } else {
         val target = Bitmap.createBitmap(dstW, dstH, Bitmap.Config.ARGB_8888)
@@ -803,7 +839,7 @@ class ControlService : AccessibilityService() {
         val filterPaint = Paint(Paint.FILTER_BITMAP_FLAG)
         scaleCanvas.drawBitmap(
           source,
-          Rect(0, cropTop, srcW, cropTop + cropH),
+          Rect(cropLeft, cropTop, cropLeft + cropW, cropTop + cropH),
           Rect(0, 0, dstW, dstH),
           filterPaint,
         )
@@ -815,12 +851,18 @@ class ControlService : AccessibilityService() {
     if (copy !== source) {
       try { source.recycle() } catch (_: Exception) {}
     }
-    val sx = dstW.toFloat() / srcW.toFloat()
+    val sx = dstW.toFloat() / cropW.toFloat()
     val sy = dstH.toFloat() / cropH.toFloat()
     val canvas = Canvas(copy)
+    val actionableCount = els.count { it.actionable }
+    // Principle 3 (Figure-Ground Separation): subtle dim veil on dense screens so active controls pop.
+    if (actionableCount > 18 && viewport.mode == BioVision.CropMode.FULL_OVERVIEW) {
+      val dimPaint = Paint().apply { color = Color.argb(34, 0, 0, 0) }
+      canvas.drawRect(0f, 0f, dstW.toFloat(), dstH.toFloat(), dimPaint)
+    }
     val outline = Paint(Paint.ANTI_ALIAS_FLAG).apply {
       style = Paint.Style.STROKE
-      strokeWidth = (dstW / 240f).coerceIn(2.5f, 4.5f)
+      strokeWidth = (dstW / 260f).coerceIn(2.0f, 4.0f)
       color = Color.rgb(0, 229, 255)
     }
     val badgeFill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -841,9 +883,10 @@ class ControlService : AccessibilityService() {
     val badgeHeight = fm.descent - fm.ascent + 9f
     for (el in els) {
       if (!el.actionable) continue
-      val l = (el.left * sx).coerceIn(0f, (dstW - 1).toFloat())
+      if (el.right < cropLeft || el.left > cropLeft + cropW || el.bottom < cropTop || el.top > cropTop + cropH) continue
+      val l = ((el.left - cropLeft) * sx).coerceIn(0f, (dstW - 1).toFloat())
       val t = ((el.top - cropTop) * sy).coerceIn(0f, (dstH - 1).toFloat())
-      val r = (el.right * sx).coerceIn(0f, dstW.toFloat())
+      val r = ((el.right - cropLeft) * sx).coerceIn(0f, dstW.toFloat())
       val b = ((el.bottom - cropTop) * sy).coerceIn(0f, dstH.toFloat())
       canvas.drawRect(l, t, r, b, outline)
       val label = el.index.toString()
@@ -1200,7 +1243,8 @@ class ControlService : AccessibilityService() {
           val shot = takeShot()
           if (shot != null) {
             FrameRing.pushAndClone(shot, nowSig).recycle()
-            step >= 2 && FrameRing.lastVisualDiffPct < 1.1f
+            val flowStatic = FrameRing.lastMotionFlow.direction == FrameRing.MotionDirection.STATIC
+            step >= 2 && (flowStatic || FrameRing.lastVisualDiffPct < 1.1f)
           } else {
             unchangedStreak >= 1
           }
@@ -2216,12 +2260,16 @@ class ControlService : AccessibilityService() {
       fullH: Int,
       cropTop: Int = 0,
       cropHeight: Int = fullH,
+      cropLeft: Int = 0,
+      cropWidth: Int = fullW,
     ): Pair<Float, Float> {
       val w = fullW.coerceAtLeast(1)
       val h = fullH.coerceAtLeast(1)
+      val effLeft = cropLeft.coerceIn(0, w - 1)
+      val effW = cropWidth.takeIf { it > 0 }?.coerceIn(1, w - effLeft) ?: (w - effLeft)
       val effTop = cropTop.coerceIn(0, h - 1)
       val effH = cropHeight.takeIf { it > 0 }?.coerceIn(1, h - effTop) ?: (h - effTop)
-      val px = (normX * w / 1000.0).toFloat().coerceIn(0f, (w - 1).coerceAtLeast(0).toFloat())
+      val px = (effLeft + normX * effW / 1000.0).toFloat().coerceIn(0f, (w - 1).coerceAtLeast(0).toFloat())
       val py = (effTop + normY * effH / 1000.0).toFloat().coerceIn(0f, (h - 1).coerceAtLeast(0).toFloat())
       return px to py
     }
