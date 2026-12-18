@@ -94,6 +94,9 @@ object UiEngram {
   private const val KIND_ENTER: Byte = 4
   private const val KIND_SWIPE: Byte = 5
   private const val KIND_BACK: Byte = 6
+  private const val KIND_OPEN_APP: Byte = 7
+  private const val KIND_HOME: Byte = 8
+  private const val KIND_RECENTS: Byte = 9
 
   const val GATE_REFLEX = 0.85f
   const val GATE_CLEAR_TEXT_LANE = 0.55f
@@ -223,8 +226,12 @@ object UiEngram {
     val prev1 = prevActions.lastOrNull()?.let(::canonicalHistoryToken) ?: "start"
     val prev2 = if (prevActions.size >= 2) canonicalHistoryToken(prevActions[prevActions.size - 2]) else "none"
     val (verb, slot) = extractVerbAndSlot(instruction)
-    val qVec = embedTextRms("$verb ${stripSlotPayload(instruction, slot)}")
-    val h1 = mix64(strHash64(normPkg) xor (screenHash * -7046029254386353131L) xor strHash64(verb))
+    val stripped = stripSlotPayload(instruction, slot)
+    val qVec = embedTextRms("$verb $stripped")
+    // For non-English/unclassified verbs ("act"), mix the Unicode instruction stem so distinct
+    // multilingual commands on the same screen (e.g. Spanish/Hindi/Arabic/Japanese) never collide.
+    val verbKey = if (verb == "act") strHash64(stripped) else strHash64(verb)
+    val h1 = mix64(strHash64(normPkg) xor (screenHash * -7046029254386353131L) xor verbKey)
     val h2 = mix64(h1 xor (strHash64(prev1) * 3935559000370003845L))
     val h3 = mix64(h2 xor (strHash64(prev2) * -4417276706812531889L))
     return EngramContext(
@@ -490,10 +497,17 @@ object UiEngram {
         group.maxDot >= 0.92f &&
         (directTargets.isEmpty() || directTargets.any { it.index == resolved.target?.index })
 
+      val exactSecondVisitUniversal = rec.hits == 1 &&
+        rec.failures == 0 &&
+        group.headVotes == HEAD_MODS.size &&
+        (rec.actionKind == KIND_OPEN_APP || rec.actionKind == KIND_HOME || rec.actionKind == KIND_RECENTS) &&
+        resolved.liveScore >= 0.98f &&
+        group.maxDot >= 0.92f
+
       val headAgreement = (group.headVotes.toFloat() / HEAD_MODS.size.toFloat()).coerceIn(0.25f, 1f)
       val baseReliability = (rec.hits.toFloat() / (rec.hits.toFloat() + 2.0f * rec.failures.toFloat() + 0.30f))
         .coerceIn(0f, 1f)
-      val reliability = if (exactSecondVisitChrome) max(baseReliability, 0.90f) else baseReliability
+      val reliability = if (exactSecondVisitChrome || exactSecondVisitUniversal) max(baseReliability, 0.90f) else baseReliability
       val orderBoost = when (rec.order) {
         3 -> 1.08f
         2 -> 1.03f
@@ -512,7 +526,7 @@ object UiEngram {
       val blockedByBrowserGuard = isWebBrowser &&
         (!richWeb || unlabeledWebIcon) &&
         resolved.liveScore < 0.95f
-      val canPromoteReflex = rec.hits >= 2 || exactSecondVisitChrome
+      val canPromoteReflex = rec.hits >= 2 || exactSecondVisitChrome || exactSecondVisitUniversal
 
       val lane = when {
         blockedByBrowserGuard -> EngramLane.VISION_VLM
@@ -653,6 +667,24 @@ object UiEngram {
       }
       DiveAction.Back -> {
         actionKind = KIND_BACK
+      }
+      DiveAction.Home -> {
+        actionKind = KIND_HOME
+      }
+      DiveAction.Recents -> {
+        actionKind = KIND_RECENTS
+      }
+      is DiveAction.OpenApp -> {
+        val appName = ControlService.cleanAppQuery(action.app).take(52)
+        if (appName.isEmpty() || appName.contains('.')) return false
+        actionKind = KIND_OPEN_APP
+        selectorLabel = appName
+      }
+      is DiveAction.Open -> {
+        val appName = ControlService.cleanAppQuery(action.app).take(52)
+        if (appName.isEmpty() || appName.contains('.') || appName.contains('/')) return false
+        actionKind = KIND_OPEN_APP
+        selectorLabel = appName
       }
       else -> return false
     }
@@ -871,6 +903,28 @@ object UiEngram {
         target = null,
         liveScore = 0.90f,
         hint = "back",
+      )
+      KIND_OPEN_APP -> {
+        val appName = rec.selectorLabel.trim()
+        if (appName.isEmpty()) return null
+        LiveResolution(
+          action = DiveAction.OpenApp(appName),
+          target = null,
+          liveScore = 0.99f,
+          hint = "open_app \"$appName\"",
+        )
+      }
+      KIND_HOME -> LiveResolution(
+        action = DiveAction.Home,
+        target = null,
+        liveScore = 0.99f,
+        hint = "home",
+      )
+      KIND_RECENTS -> LiveResolution(
+        action = DiveAction.Recents,
+        target = null,
+        liveScore = 0.99f,
+        hint = "recents",
       )
       else -> null
     }

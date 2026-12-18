@@ -245,4 +245,54 @@ class GenericMultilingualBenchmarkTest {
     assertTrue(ctx.screenHash != 0L)
     assertTrue(ctx.ngram1 != 0L)
   }
+
+  @Test
+  fun v120_universalMultilingualEngramDistillsAndFiresZeroGpuReflexAcrossScriptsWithoutCollisions() {
+    val launcherPkg = "com.vendor.launcher"
+    val w = 1440
+    val h = 3120
+    val homeScreen = listOf(
+      DiveElement(index = 1, kind = "TextView", label = "Phone", cx = 200, cy = 2800, clickable = true),
+      DiveElement(index = 2, kind = "TextView", label = "Camera", cx = 1200, cy = 2800, clickable = true),
+    )
+
+    val multilingualPairs = listOf(
+      "abrir Ajustes" to DiveAction.OpenApp("Settings"),
+      "\u0938\u0947\u091F\u093F\u0902\u0917\u094D\u0938 \u0916\u094B\u0932\u094B" to DiveAction.OpenApp("Settings"),
+      "\u0627\u0641\u062A\u062D \u0627\u0644\u0625\u0639\u062F\u0627\u062F\u0627\u062A" to DiveAction.OpenApp("Settings"),
+      "\u8A2D\u5B9A\u3092\u958B\u3044\u3066" to DiveAction.OpenApp("Settings"),
+      "abrir Calendar" to DiveAction.OpenApp("Calendar"),
+      "volver al inicio" to DiveAction.Home,
+    )
+
+    // 1. All 6 multilingual phrases on the exact same Home Screen get DISTINCT ngram1 hashes (zero collisions!)
+    val contexts = multilingualPairs.map { (cmd, _) ->
+      UiEngram.buildContext(launcherPkg, homeScreen, w, h, emptyList(), cmd)
+    }
+    assertEquals(multilingualPairs.size, contexts.map { it.ngram1 }.toSet().size)
+
+    // 2. Distill each once (as happens after 1st-visit Lane B Gemma 4 turn)
+    for (i in multilingualPairs.indices) {
+      assertTrue(
+        UiEngram.recordTransition(contexts[i], multilingualPairs[i].second, null, emptyList(), w, h, 9000L + i),
+      )
+    }
+
+    // 3. On the very 2nd visit, EVERY language fires 0-GPU Lane A REFLEX with the exact distilled action!
+    for ((cmd, expectedAction) in multilingualPairs) {
+      val dec = UiEngram.route(
+        pkg = launcherPkg,
+        elements = homeScreen,
+        focusedField = null,
+        directTargets = emptyList(),
+        screenW = w,
+        screenH = h,
+        prevActions = emptyList(),
+        instruction = cmd,
+        isWebBrowser = false,
+      )
+      assertEquals("Expected 0-GPU Lane A REFLEX on 2nd visit for '$cmd'", EngramLane.REFLEX, dec.lane)
+      assertEquals("Expected exact action for '$cmd'", expectedAction, dec.action)
+    }
+  }
 }

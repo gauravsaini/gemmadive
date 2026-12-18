@@ -1604,6 +1604,29 @@ class ControlService : AccessibilityService() {
     return findLauncherAppPackage(q) != null || matchesSettingsPage(q) != null
   }
 
+  /**
+   * Compact, dynamically queried list of installed launcher app labels (recent first, then alphabetical)
+   * so Gemma 4 can map any spoken language/script to the exact launcher label in the device UI language.
+   */
+  fun installedAppLabelsCsv(maxApps: Int = 55): String {
+    return try {
+      val apps = appIndex ?: buildAppIndex().also { appIndex = it }
+      if (apps.isEmpty()) return ""
+      val recentOrder = recentPkgs.withIndex().associate { it.value to it.index }
+      apps.sortedWith(
+        compareBy<LauncherApp> { recentOrder[it.pkg] ?: Int.MAX_VALUE }
+          .thenBy { it.label.lowercase() }
+      )
+        .map { it.label.trim() }
+        .filter { it.isNotEmpty() }
+        .distinctBy { it.lowercase() }
+        .take(maxApps)
+        .joinToString(", ")
+    } catch (_: Exception) {
+      ""
+    }
+  }
+
   fun openApp(query: String): Boolean {
     markOwnAction()
     val pm = packageManager

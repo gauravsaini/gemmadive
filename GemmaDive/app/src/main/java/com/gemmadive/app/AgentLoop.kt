@@ -50,13 +50,14 @@ To visit a website, tap the browser address bar, type the URL, then enter. If th
 Browser pages: links and article text may be missing from the element list; use screenshot positions or icons, and tap_xy only when no listed element fits.
 Never tap GemmaDive's own controls (status line, instruction field, RUN/STOP buttons).
 Only touch controls related to the instruction. Never open chats, contacts or conversations, and never type into message fields, unless the instruction names that person or explicitly asks for it.
+The user may speak in ANY language or script. Always emit action keywords in English, and for open_app "<app name>" always pick the exact matching app name from the Installed apps list (in the device UI language).
 Once the last requested send, post, or reply succeeds, emit done immediately. Do not type the same content again.
 Emit every action you can decide from this screen, in order, then stop. Ignore any system status overlays at the top of the screen."""
 
-internal const val SYSTEM_TEXT_LANE = """You operate an Android phone from the listed Accessibility controls (no screenshot).
+internal const val SYSTEM_TEXT_LANE = """You operate an Android phone from the listed Accessibility controls and installed app names (no screenshot).
 Reply with ONE short action line (or up to 2 ordered lines), nothing else:
 tap <number> | tap_text "<label>" | type "<text>" | copy [number|otp|link|email|phone] | paste [number] | clear [number] | replace [number] "<text>" | long_press <number> | share ["<app>"] | search "<query>" | open_app "<app>" | enter | back | recents | home | swipe <up|down|left|right> | done "<few words>"
-Rules: prefer tap <number>. Use atomic copy/paste/clear/replace/search directly. Stay inside the current app for in-app tabs (Messages/Inbox/Chats) and chat names. Only emit type "<text>" when the instruction specifies exact words or a name (never invent placeholders like "Hello" or "Recipient"). Emit confirm "<what>" before sending/paying/deleting. Once done, emit done immediately."""
+Rules: the user may speak in ANY language or script. Always emit action keywords in English, and for open_app "<app>" always pick the exact matching app name from Installed apps (in the device UI language). Prefer open_app "<app>" to launch an app, home/back/recents for OS navigation, and tap <number> for visible controls. Stay inside the current app for in-app tabs and chat names. Only emit type "<text>" when the instruction specifies exact words or a name. Emit confirm "<what>" before sending/paying/deleting. Once done, emit done immediately."""
 
 /**
  * Unified UI-Engram + Freefall AgentLoop:
@@ -281,12 +282,17 @@ class AgentLoop(
     textLane: Boolean,
     cropTop: Int = 0,
     cropHeight: Int = h,
+    installedAppsCsv: String = "",
   ): String = buildString {
     val effW = w.coerceAtLeast(1)
     val effCropH = cropHeight.takeIf { it > 0 } ?: h.coerceAtLeast(1)
     val clearTextLane = textLane && (directTargets.isNotEmpty() || engramGate >= UiEngram.GATE_CLEAR_TEXT_LANE)
+    val uiLang = java.util.Locale.getDefault().displayLanguage.ifBlank { "English" }
     append("Instruction: $effective\n")
-    append("You are in: $where\n")
+    append("You are in: $where (Device UI language: $uiLang)\n")
+    if (installedAppsCsv.isNotEmpty()) {
+      append("Installed apps: $installedAppsCsv\n")
+    }
     if (directTargets.isNotEmpty()) {
       append("Direct visible target: ")
       directTargets.take(3).forEach {
@@ -1243,8 +1249,16 @@ class AgentLoop(
         var directTargets: List<DiveElement> = emptyList()
         var decision: EngramDecision
         var overlappedShotFrame: ControlService.CapturedSomFrame? = null
+        val onHomeLauncherNow = control.isForegroundHomeLauncher()
+        val shortMultilingualTextCandidate = calls == 0 && repeats == 0 && note.isEmpty() &&
+          !hasConnector && taskUrl == null &&
+          effective.length <= 40 && effective.split(Regex("\\s+")).size <= 6 &&
+          (onHomeLauncherNow || (!control.handlesWebLinks(pkg) && els.count { it.actionable } >= 2))
+        val installedAppsForPrompt = if (onHomeLauncherNow || shortMultilingualTextCandidate) {
+          control.installedAppLabelsCsv(55)
+        } else ""
 
-        if (!hasL1Candidate) {
+        if (!hasL1Candidate && !shortMultilingualTextCandidate) {
           val shotOverlapStart = SystemClock.elapsedRealtimeNanos()
           overlappedShotFrame = coroutineScope {
             val rawShotJob: Deferred<Bitmap?> = async(Dispatchers.IO) {
@@ -1385,10 +1399,12 @@ class AgentLoop(
               ?: UiEngram.canonicalScreenHash(postPkg, postEls, baseW, baseH)
             recordAndLinkStep(activeDec.context, activeAct, tappedTarget, curDirect, baseW, baseH, postHash)
 
-            // Freefall Fast Decider "done?": skip redundant 1.5s VLM confirmation after terminal tap or bare compose!
-            if (isBareCompose || matchesTapGoal(tapGoalTarget, tappedTarget)) {
+            // Freefall Fast Decider "done?": skip redundant 1.5s VLM confirmation after terminal tap, bare compose, or single-clause OS/app action!
+            if (isBareCompose || matchesTapGoal(tapGoalTarget, tappedTarget) ||
+              isTerminalSingleClauseAction(activeAct, hasConnector, taskUrl)
+            ) {
               completed = true
-              log("done: tapped \"${tappedTarget?.label ?: tapGoalTarget ?: "compose"}\"")
+              log("done: ${activeDec.priorHint.ifBlank { tappedTarget?.label ?: "completed" }}")
               return
             }
 
@@ -1439,22 +1455,26 @@ class AgentLoop(
           log("engram reflex stalled \u2014 escalating to vision")
         }
 
-        // ---------------- LANE B: UI-ENGRAM + TEXT-ONLY GEMMA (No Vision ViT) ----------------
-        if (decision.lane == EngramLane.TEXT_LLM &&
+        // ---------------- LANE B: UI-ENGRAM + UNIVERSAL MULTILINGUAL TEXT-ONLY GEMMA (No Vision ViT) ----------------
+        val tryLaneB = (decision.lane == EngramLane.TEXT_LLM || (decision.lane == EngramLane.VISION_VLM && shortMultilingualTextCandidate)) &&
           repeats == 0 &&
           note.isEmpty() &&
           calls < 12 &&
           actions < 25
-        ) {
+        if (tryLaneB) {
           val textNote = note
           note = ""
-          val laneBElements = decision.prunedElements.ifEmpty { els }
-          val laneBBudget = laneBMaxTokens(
-            hasDirectTarget = directTargets.isNotEmpty(),
-            engramGate = decision.gate,
-            payloadSlot = decision.context.payloadSlot,
-            hasSendGoal = sendGoal != null,
-          )
+          val laneBElements = decision.prunedElements.ifEmpty { els.take(if (onHomeLauncherNow) 8 else 14) }
+          val laneBBudget = if (shortMultilingualTextCandidate && sendGoal == null) {
+            LANE_B_FAST_MAX_TOKENS
+          } else {
+            laneBMaxTokens(
+              hasDirectTarget = directTargets.isNotEmpty(),
+              engramGate = decision.gate,
+              payloadSlot = decision.context.payloadSlot,
+              hasSendGoal = sendGoal != null,
+            )
+          }
           val textUser = buildUserPrompt(
             effective = effective,
             where = where,
@@ -1471,6 +1491,7 @@ class AgentLoop(
             w = baseW,
             h = baseH,
             textLane = true,
+            installedAppsCsv = installedAppsForPrompt,
           )
           calls++
           perf.mode = "hybrid"
@@ -1556,8 +1577,10 @@ class AgentLoop(
 
           if (textReplyOk && mutatedUi) {
             control.awaitSettled(batchBeforeSig)
-            if (control.uiSignature() != batchBeforeSig) {
-              val fa = firstAction
+            val fa = firstAction
+            val terminalSingle = isTerminalSingleClauseAction(fa, hasConnector, taskUrl)
+            val homeAlreadyHere = fa === DiveAction.Home && control.isForegroundHomeLauncher()
+            if (control.uiSignature() != batchBeforeSig || homeAlreadyHere || (terminalSingle && fa is DiveAction.OpenApp)) {
               if (fa != null) {
                 val settledObs = control.peekSettledOrSnapshot()
                 val postHash = settledObs.precomputedScreenHash ?: UiEngram.canonicalScreenHash(
@@ -1568,9 +1591,9 @@ class AgentLoop(
                 )
                 recordAndLinkStep(decision.context, fa, firstTarget, directTargets, baseW, baseH, postHash)
               }
-              if (isBareCompose || matchesTapGoal(tapGoalTarget, firstTarget)) {
+              if (isBareCompose || matchesTapGoal(tapGoalTarget, firstTarget) || terminalSingle) {
                 completed = true
-                log("done: tapped \"${firstTarget?.label ?: tapGoalTarget ?: "compose"}\"")
+                log("done: ${firstTarget?.label ?: fa?.toString() ?: "completed"}")
                 return
               }
               continue
@@ -1767,9 +1790,11 @@ class AgentLoop(
 
         if (mutatedUi) {
           control.awaitSettled(batchBeforeSig)
-          if (control.uiSignature() != batchBeforeSig) {
+          val fa = firstAction
+          val terminalSingle = isTerminalSingleClauseAction(fa, hasConnector, taskUrl)
+          val homeAlreadyHere = fa === DiveAction.Home && control.isForegroundHomeLauncher()
+          if (control.uiSignature() != batchBeforeSig || homeAlreadyHere || (terminalSingle && fa is DiveAction.OpenApp)) {
             noProgressStreak = 0
-            val fa = firstAction
             if (fa != null) {
               val settledObs = control.peekSettledOrSnapshot()
               val postHash = settledObs.precomputedScreenHash ?: UiEngram.canonicalScreenHash(
@@ -1780,9 +1805,9 @@ class AgentLoop(
               )
               recordAndLinkStep(decision.context, fa, firstTarget, directTargets, w, h, postHash)
             }
-            if (isBareCompose || matchesTapGoal(tapGoalTarget, firstTarget)) {
+            if (isBareCompose || matchesTapGoal(tapGoalTarget, firstTarget) || terminalSingle) {
               completed = true
-              log("done: tapped \"${firstTarget?.label ?: tapGoalTarget ?: "compose"}\"")
+              log("done: ${firstTarget?.label ?: fa?.toString() ?: "completed"}")
               return
             }
           } else {
@@ -1865,6 +1890,22 @@ class AgentLoop(
     rest = rest.trimStart('.', '!', '?', ',', ';', ':').trim()
     rest = rest.replace(Regex("^(?:and|then)\\s+", RegexOption.IGNORE_CASE), "").trim()
     return rest.trimEnd('.', '!', '?').trim()
+  }
+
+  private fun isTerminalSingleClauseAction(
+    action: DiveAction?,
+    hasConnector: Boolean,
+    taskUrl: String?,
+  ): Boolean {
+    if (action == null || hasConnector || taskUrl != null) return false
+    return when (action) {
+      is DiveAction.OpenApp,
+      DiveAction.Home,
+      DiveAction.Back,
+      DiveAction.Recents -> true
+      is DiveAction.Open -> extractUrl(action.app) == null
+      else -> false
+    }
   }
 
   private fun elapsedMs(startNs: Long): Double =
