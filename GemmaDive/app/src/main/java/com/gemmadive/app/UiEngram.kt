@@ -1,0 +1,1066 @@
+package com.gemmadive.app
+
+import android.content.Context
+import android.util.Log
+import java.io.File
+import java.io.RandomAccessFile
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.nio.MappedByteBuffer
+import java.nio.channels.FileChannel
+import kotlin.math.abs
+import kotlin.math.exp
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.roundToInt
+import kotlin.math.sqrt
+
+private const val TAG = "UiEngram"
+
+enum class EngramLane {
+  REFLEX,
+  TEXT_LLM,
+  VISION_VLM,
+}
+
+data class EngramContext(
+  val pkg: String,
+  val screenHash: Long,
+  val prev1: String,
+  val prev2: String,
+  val verb: String,
+  val payloadSlot: String,
+  val queryVec: FloatArray,
+  val ngram1: Long,
+  val ngram2: Long,
+  val ngram3: Long,
+)
+
+data class EngramDecision(
+  val lane: EngramLane,
+  val gate: Float,
+  val context: EngramContext,
+  val action: DiveAction? = null,
+  val targetElement: DiveElement? = null,
+  val expectedPostHash: Long = 0L,
+  val priorHint: String = "",
+  val prunedElements: List<DiveElement> = emptyList(),
+  val matchedFingerprint: Long = 0L,
+  val matchedOrder: Int = 0,
+  val macroNextFp: Long = 0L,
+  val macroNextOrder: Int = 0,
+)
+
+/**
+ * UI-Engram: DeepSeek Engram-inspired Conditional Action Memory for mobile UI control.
+ *
+ * - Offloads static UI N-gram pattern memory to an O(1) memory-mapped file on UFS flash
+ *   (`ui_engram.bin`, zero GPU VRAM).
+ * - Compresses volatile Accessibility trees + user utterances into canonical UI N-grams
+ *   (N in {1, 2, 3}) hashed across K = 4 prime-modulus heads.
+ * - Supports Multi-Step Macro-Chain continuations (`macroNextFp` + `postSigHash` checkpoints)
+ *   and Confidence-Weighted LFU Slot Eviction (`hits - 2 * failures`) so high-value daily routes
+ *   (Telegram, Chrome, Settings) are never overwritten by transient hash collisions.
+ */
+object UiEngram {
+  private const val FILE_NAME = "ui_engram.bin"
+  private const val MAGIC = 0x5549454E4752414DL // "UIENGRAM"
+  private const val VERSION = 1
+  private const val HEADER_BYTES = 64
+  private const val SLOT_BYTES = 256
+  private const val VEC_DIM = 16
+
+  private val HEAD_MODS = intArrayOf(1021, 1031, 1033, 1039)
+  private val HEAD_OFFSETS = IntArray(HEAD_MODS.size).also { offsets ->
+    var acc = 0
+    for (i in HEAD_MODS.indices) {
+      offsets[i] = acc
+      acc += HEAD_MODS[i]
+    }
+  }
+  private val TOTAL_SLOTS = HEAD_MODS.sum()
+  private val TOTAL_BYTES = HEADER_BYTES + TOTAL_SLOTS * SLOT_BYTES
+
+  private val HASH_MULTS = arrayOf(
+    longArrayOf(-7046029254386353131L, -4417276706812531889L, 1609587929392839161L, -8796714831421723037L),
+    longArrayOf(6364136223846793005L, 1442695040888963407L, -5435081209227447693L, 2862933555777941757L),
+    longArrayOf(-7766419124234389259L, 3935559000370003845L, -2270495763042885877L, 7046029288634856825L),
+  )
+
+  private const val KIND_NONE: Byte = 0
+  private const val KIND_TAP_CHROME: Byte = 1
+  private const val KIND_TAP_TARGET: Byte = 2
+  private const val KIND_TYPE_SLOT: Byte = 3
+  private const val KIND_ENTER: Byte = 4
+  private const val KIND_SWIPE: Byte = 5
+  private const val KIND_BACK: Byte = 6
+
+  const val GATE_REFLEX = 0.85f
+  const val GATE_TEXT_LLM = 0.40f
+  const val PROTECTED_UTILITY_FLOOR = 2
+
+  private val RE_VERB_SEND = Regex("\\b(?:send|message|text|reply|post|tweet|submit|bhej|bhejo)\\b")
+  private val RE_VERB_SEARCH = Regex("\\b(?:search|find|look up|lookup|dhoond|dhoondo|khojo)\\b")
+  private val RE_VERB_NAV = Regex("\\b(?:visit|browse|navigate|url|http|www\\.)\\b")
+  private val RE_VERB_TYPE = Regex("\\b(?:type|write|enter|input|likh|likho)\\b")
+  private val RE_VERB_TOGGLE = Regex("\\b(?:turn on|turn off|enable|disable|toggle|switch|chalu|band)\\b")
+  private val RE_VERB_BACK = Regex("\\b(?:back|return|wapas|peeche)\\b")
+  private val RE_VERB_SCROLL = Regex("\\b(?:scroll|swipe|neeche|upar)\\b")
+  private val RE_VERB_TAP = Regex("\\b(?:tap|click|select|choose|press|daba|dabao)\\b")
+  private val RE_VERB_OPEN = Regex("\\b(?:open|launch|start|khol|kholo)\\b")
+  private val RE_QUOTED_SLOT = Regex("[\"'\u201c\u201d]([^\"'\u201c\u201d]{1,120})[\"'\u201c\u201d]")
+  private val RE_SAYING_SLOT = Regex(
+    "\\b(?:saying|type|write|likho|search(?:\\s+for)?|message|send|bhejo)\\s+(.+)$",
+    RegexOption.IGNORE_CASE,
+  )
+  private val RE_SLOT_PRONOUN_PREFIX = Regex(
+    "^(?:him|her|them|me|us|a\\s+message)\\s+",
+    RegexOption.IGNORE_CASE,
+  )
+
+  private val lock = Any()
+  @Volatile private var mmap: MappedByteBuffer? = null
+  // ~37 KB L1-resident header mirror: rejects probe misses lock-free without touching UFS mmap.
+  private val headerFps = LongArray(TOTAL_SLOTS)
+  private val headerOrders = ByteArray(TOTAL_SLOTS)
+
+  fun init(context: Context) {
+    if (mmap != null) return
+    initWithFile(File(context.applicationContext.filesDir, FILE_NAME), forceRebind = false)
+  }
+
+  internal fun initWithFile(file: File, forceRebind: Boolean = true) {
+    synchronized(lock) {
+      if (!forceRebind && mmap != null) return
+      try {
+        file.parentFile?.mkdirs()
+        RandomAccessFile(file, "rw").use { raf ->
+          if (raf.length() != TOTAL_BYTES.toLong()) {
+            raf.setLength(TOTAL_BYTES.toLong())
+          }
+          val buf = raf.channel.map(FileChannel.MapMode.READ_WRITE, 0L, TOTAL_BYTES.toLong())
+          buf.order(ByteOrder.LITTLE_ENDIAN)
+          val magic = buf.getLong(0)
+          val ver = buf.getInt(8)
+          if (magic != MAGIC || ver != VERSION) {
+            val zero = ByteArray(4096)
+            buf.position(0)
+            var left = TOTAL_BYTES
+            while (left > 0) {
+              val n = min(left, zero.size)
+              buf.put(zero, 0, n)
+              left -= n
+            }
+            buf.putLong(0, MAGIC)
+            buf.putInt(8, VERSION)
+            buf.force()
+          }
+          for (i in 0 until TOTAL_SLOTS) {
+            val base = HEADER_BYTES + i * SLOT_BYTES
+            headerFps[i] = buf.getLong(base)
+            headerOrders[i] = buf.get(base + 8)
+          }
+          mmap = buf
+          if (!forceRebind) {
+            Log.i(TAG, "mmap initialized (${TOTAL_BYTES / 1024}KB, $TOTAL_SLOTS slots across ${HEAD_MODS.size} prime heads, L1 header index warm)")
+          }
+        }
+      } catch (e: Exception) {
+        if (!forceRebind) Log.w(TAG, "mmap init failed: ${e.message}")
+      }
+    }
+  }
+
+  /** Touch mapped header in background during wake-word partial speech so OS pages stay hot. */
+  fun prefetchAsync() {
+    val buf = mmap ?: return
+    try {
+      buf.getLong(0)
+    } catch (_: Exception) {}
+  }
+
+  /** Confidence-weighted LFU utility score: protects verified daily routes while decaying broken ones. */
+  fun slotUtilityScore(hits: Int, failures: Int): Int = hits - 2 * failures
+
+  fun buildContext(
+    pkg: String,
+    elements: List<DiveElement>,
+    screenW: Int,
+    screenH: Int,
+    prevActions: List<String>,
+    instruction: String,
+    precomputedScreenHash: Long = 0L,
+  ): EngramContext {
+    val normPkg = pkg.trim().lowercase().ifEmpty { "unknown" }
+    val screenHash = if (precomputedScreenHash != 0L) {
+      precomputedScreenHash
+    } else {
+      canonicalScreenHash(normPkg, elements, screenW, screenH)
+    }
+    val prev1 = prevActions.lastOrNull()?.let(::canonicalHistoryToken) ?: "start"
+    val prev2 = if (prevActions.size >= 2) canonicalHistoryToken(prevActions[prevActions.size - 2]) else "none"
+    val (verb, slot) = extractVerbAndSlot(instruction)
+    val qVec = embedTextRms("$verb ${stripSlotPayload(instruction, slot)}")
+    val h1 = mix64(strHash64(normPkg) xor (screenHash * -7046029254386353131L) xor strHash64(verb))
+    val h2 = mix64(h1 xor (strHash64(prev1) * 3935559000370003845L))
+    val h3 = mix64(h2 xor (strHash64(prev2) * -4417276706812531889L))
+    return EngramContext(
+      pkg = normPkg,
+      screenHash = screenHash,
+      prev1 = prev1,
+      prev2 = prev2,
+      verb = verb,
+      payloadSlot = slot,
+      queryVec = qVec,
+      ngram1 = if (h1 == 0L) 1L else h1,
+      ngram2 = if (h2 == 0L) 2L else h2,
+      ngram3 = if (h3 == 0L) 3L else h3,
+    )
+  }
+
+  fun canonicalScreenHash(
+    pkg: String,
+    elements: List<DiveElement>,
+    screenW: Int,
+    screenH: Int,
+  ): Long {
+    val w = screenW.coerceAtLeast(1)
+    val h = screenH.coerceAtLeast(1)
+    var acc = strHash64Lower(pkg, pkg.length)
+    var taken = 0
+    for (i in elements.indices) {
+      val el = elements[i]
+      if (!el.actionable) continue
+      val gx = (el.cx * 4 / w).coerceIn(0, 3)
+      val gy = (el.cy * 6 / h).coerceIn(0, 5)
+      val role = (if (el.editable) 1 else 0) or
+        (if (el.checked != null) 2 else 0) or
+        (if (el.editable && el.value.isNotBlank()) 4 else 0)
+      var th = strHash64Lower(el.kind, el.kind.length)
+      th = mix64(th * 31L + strHash64Lower(el.identifier, min(24, el.identifier.length)))
+      th = mix64(th * 31L + ((role shl 8) or (gx shl 4) or gy).toLong())
+      acc = mix64(acc * 31L + th)
+      taken += 1
+      if (taken >= 24) break
+    }
+    return if (acc == 0L) 1L else acc
+  }
+
+  /**
+   * Probe K=4 prime-modulus heads across N in {3, 2, 1}, compute context-aware gate alpha,
+   * and select REFLEX (0 GPU), TEXT_LLM (no Vision ViT), or VISION_VLM (full Set-of-Mark).
+   */
+  fun route(
+    pkg: String,
+    elements: List<DiveElement>,
+    focusedField: DiveElement?,
+    directTargets: List<DiveElement>,
+    screenW: Int,
+    screenH: Int,
+    prevActions: List<String>,
+    instruction: String,
+    isWebBrowser: Boolean,
+    precomputedScreenHash: Long = 0L,
+  ): EngramDecision {
+    val ctx = buildContext(pkg, elements, screenW, screenH, prevActions, instruction, precomputedScreenHash)
+    val buf = mmap ?: return EngramDecision(EngramLane.VISION_VLM, 0f, ctx)
+    if (elements.isEmpty()) return EngramDecision(EngramLane.VISION_VLM, 0f, ctx)
+    return probeCandidates(
+      buf = buf,
+      ctx = ctx,
+      ngrams = listOf(3 to ctx.ngram3, 2 to ctx.ngram2, 1 to ctx.ngram1),
+      elements = elements,
+      focusedField = focusedField,
+      directTargets = directTargets,
+      screenW = screenW,
+      screenH = screenH,
+      isWebBrowser = isWebBrowser,
+    ) ?: EngramDecision(EngramLane.VISION_VLM, 0f, ctx)
+  }
+
+  /**
+   * Follow a Multi-Step Macro-Chain continuation in Lane A after verifying that the live
+   * intermediate screen hash matches `expectedPostHash`. Returns `null` immediately on
+   * screen divergence or if confidence drops below `GATE_REFLEX`.
+   */
+  fun followMacroStep(
+    expectedPostHash: Long,
+    macroNextFp: Long,
+    macroNextOrder: Int,
+    pkg: String,
+    elements: List<DiveElement>,
+    focusedField: DiveElement?,
+    directTargets: List<DiveElement>,
+    screenW: Int,
+    screenH: Int,
+    prevActions: List<String>,
+    instruction: String,
+    isWebBrowser: Boolean,
+    precomputedScreenHash: Long = 0L,
+  ): EngramDecision? {
+    val buf = mmap ?: return null
+    if (elements.isEmpty()) return null
+    val liveHash = if (precomputedScreenHash != 0L) {
+      precomputedScreenHash
+    } else {
+      canonicalScreenHash(pkg, elements, screenW, screenH)
+    }
+    if (expectedPostHash != 0L && liveHash != expectedPostHash) {
+      return null
+    }
+    val ctx = buildContext(pkg, elements, screenW, screenH, prevActions, instruction, liveHash)
+    val probes = ArrayList<Pair<Int, Long>>(4)
+    if (macroNextFp != 0L && macroNextOrder in 1..3) {
+      probes.add(macroNextOrder to macroNextFp)
+    }
+    for (p in listOf(3 to ctx.ngram3, 2 to ctx.ngram2, 1 to ctx.ngram1)) {
+      if (p !in probes) probes.add(p)
+    }
+    val decision = probeCandidates(
+      buf = buf,
+      ctx = ctx,
+      ngrams = probes,
+      elements = elements,
+      focusedField = focusedField,
+      directTargets = directTargets,
+      screenW = screenW,
+      screenH = screenH,
+      isWebBrowser = isWebBrowser,
+    ) ?: return null
+    return if (decision.lane == EngramLane.REFLEX && decision.action != null) decision else null
+  }
+
+  private fun probeCandidates(
+    buf: MappedByteBuffer,
+    ctx: EngramContext,
+    ngrams: List<Pair<Int, Long>>,
+    elements: List<DiveElement>,
+    focusedField: DiveElement?,
+    directTargets: List<DiveElement>,
+    screenW: Int,
+    screenH: Int,
+    isWebBrowser: Boolean,
+  ): EngramDecision? {
+    data class CandidateGroup(
+      val rec: SlotRecord,
+      var headVotes: Int,
+      var maxDot: Float,
+    )
+
+    val groups = LinkedHashMap<String, CandidateGroup>()
+    var hitsFound = false
+    // Lock-free L1 pre-filter: skip synchronized(lock) and MappedByteBuffer entirely on misses.
+    for ((order, fp) in ngrams) {
+      for (head in HEAD_MODS.indices) {
+        val slotIdx = slotIndex(fp, order, head)
+        if (headerFps[slotIdx] == fp && headerOrders[slotIdx].toInt() == order) {
+          hitsFound = true
+          break
+        }
+      }
+      if (hitsFound) break
+    }
+    if (!hitsFound) return null
+
+    synchronized(lock) {
+      for ((order, fp) in ngrams) {
+        for (head in HEAD_MODS.indices) {
+          val slotIdx = slotIndex(fp, order, head)
+          if (headerFps[slotIdx] != fp || headerOrders[slotIdx].toInt() != order) continue
+          val rec = readSlotMatching(buf, slotIdx, fp, order) ?: continue
+          val sig = "${rec.order}|${rec.actionKind}|${rec.selectorId}|${rec.selectorKind}|${rec.selectorLabel}|${rec.extra}"
+          val dot = rmsDotGate(ctx.queryVec, rec.keyVec)
+          val existing = groups[sig]
+          if (existing == null) {
+            groups[sig] = CandidateGroup(rec, 1, dot)
+          } else {
+            existing.headVotes += 1
+            if (dot > existing.maxDot) existing.maxDot = dot
+          }
+        }
+      }
+    }
+
+    var bestDecision: EngramDecision? = null
+    for (group in groups.values) {
+      val rec = group.rec
+      val resolved = resolveLiveAction(
+        rec = rec,
+        ctx = ctx,
+        elements = elements,
+        focusedField = focusedField,
+        directTargets = directTargets,
+        screenW = screenW,
+        screenH = screenH,
+      ) ?: continue
+
+      val headAgreement = (group.headVotes.toFloat() / HEAD_MODS.size.toFloat()).coerceIn(0.25f, 1f)
+      val reliability = (rec.hits.toFloat() / (rec.hits.toFloat() + 2.0f * rec.failures.toFloat() + 0.30f))
+        .coerceIn(0f, 1f)
+      val orderBoost = when (rec.order) {
+        3 -> 1.08f
+        2 -> 1.03f
+        else -> 0.97f
+      }
+      val rawAlpha = resolved.liveScore *
+        (0.55f * group.maxDot + 0.45f * headAgreement) *
+        reliability *
+        orderBoost
+      val alpha = rawAlpha.coerceIn(0f, 0.99f)
+
+      val lane = when {
+        // Web browser pages hide DOM content from Accessibility; never skip Vision inside page bodies
+        // unless matching top browser chrome with high confidence.
+        isWebBrowser && resolved.liveScore < 0.95f -> EngramLane.VISION_VLM
+        alpha >= GATE_REFLEX && rec.hits >= 2 -> EngramLane.REFLEX
+        alpha >= GATE_TEXT_LLM && elements.count { it.actionable } >= 2 -> EngramLane.TEXT_LLM
+        else -> EngramLane.VISION_VLM
+      }
+      val pruned = if (lane == EngramLane.TEXT_LLM) {
+        pruneElementsForTextLane(elements, resolved.target, directTargets, focusedField, ctx.queryVec)
+      } else emptyList()
+
+      val candidate = EngramDecision(
+        lane = lane,
+        gate = alpha,
+        context = ctx,
+        action = resolved.action,
+        targetElement = resolved.target,
+        expectedPostHash = rec.postSigHash,
+        priorHint = resolved.hint,
+        prunedElements = pruned,
+        matchedFingerprint = rec.fingerprint,
+        matchedOrder = rec.order,
+        macroNextFp = rec.macroNextFp,
+        macroNextOrder = rec.macroNextOrder,
+      )
+      if (bestDecision == null || candidate.gate > bestDecision.gate) {
+        bestDecision = candidate
+      }
+    }
+    return bestDecision
+  }
+
+  /**
+   * Link two consecutive verified transitions within the same task into a Multi-Step Macro-Chain
+   * (`parentCtx --[verifiedMidScreenHash]--> childCtx.ngram3`), enabling 0-GPU multi-step Reflex bursts.
+   */
+  fun linkMacroStep(
+    parentCtx: EngramContext,
+    childCtx: EngramContext,
+    verifiedMidScreenHash: Long,
+  ): Boolean {
+    val buf = mmap ?: return false
+    if (parentCtx.screenHash == childCtx.screenHash) return false
+    var linkedAny = false
+    val parentOrders = listOf(1 to parentCtx.ngram1, 2 to parentCtx.ngram2, 3 to parentCtx.ngram3)
+    synchronized(lock) {
+      for ((order, fp) in parentOrders) {
+        for (head in HEAD_MODS.indices) {
+          val idx = slotIndex(fp, order, head)
+          val prev = readSlotMatching(buf, idx, fp, order) ?: continue
+          writeSlot(
+            buf = buf,
+            slotIdx = idx,
+            rec = prev.copy(
+              postSigHash = if (verifiedMidScreenHash != 0L) verifiedMidScreenHash else prev.postSigHash,
+              macroNextFp = childCtx.ngram3,
+              macroNextOrder = 3,
+            ),
+          )
+          linkedAny = true
+        }
+      }
+    }
+    return linkedAny
+  }
+
+  /**
+   * Online self-distillation with Confidence-Weighted LFU Slot Eviction (`hits - 2 * failures`):
+   * - Reinforces matching slots (`hits + 1`, halves `failures`, preserves macro links).
+   * - Never overwrites a colliding incumbent slot whose utility score >= `PROTECTED_UTILITY_FLOOR` (2).
+   * - If all 4 prime heads collide with protected routes, gently ages only the single weakest head.
+   */
+  fun recordTransition(
+    ctx: EngramContext,
+    action: DiveAction,
+    targetElement: DiveElement?,
+    directTargets: List<DiveElement>,
+    screenW: Int,
+    screenH: Int,
+    postScreenHash: Long,
+  ): Boolean {
+    val buf = mmap ?: return false
+    val w = screenW.coerceAtLeast(1)
+    val h = screenH.coerceAtLeast(1)
+
+    val actionKind: Byte
+    var selectorId = ""
+    var selectorKind = ""
+    var selectorLabel = ""
+    var qx = 500
+    var qy = 500
+    var extra = ""
+
+    when (action) {
+      is DiveAction.Tap, is DiveAction.TapText -> {
+        val el = targetElement ?: return false
+        val isDynamicTarget = directTargets.any {
+          it.index == el.index || (el.label.isNotBlank() && it.label.equals(el.label, ignoreCase = true))
+        }
+        actionKind = if (isDynamicTarget) KIND_TAP_TARGET else KIND_TAP_CHROME
+        selectorId = el.identifier.take(44)
+        selectorKind = el.kind.take(22)
+        // Never persist dynamic person/contact targets in chrome label; keep static chrome labels only.
+        selectorLabel = if (isDynamicTarget) "" else el.label.substringBefore(" \u00B7 ").take(52)
+        qx = (el.cx * 1000 / w).coerceIn(0, 1000)
+        qy = (el.cy * 1000 / h).coerceIn(0, 1000)
+      }
+      is DiveAction.Type -> {
+        // Only distill parameterized slot typing so private literal messages are never replayed.
+        if (ctx.payloadSlot.isBlank()) return false
+        val normTyped = action.text.trim().lowercase()
+        val normSlot = ctx.payloadSlot.trim().lowercase()
+        if (normTyped != normSlot && !normSlot.contains(normTyped) && !normTyped.contains(normSlot)) {
+          return false
+        }
+        actionKind = KIND_TYPE_SLOT
+        selectorId = targetElement?.identifier?.take(44).orEmpty()
+        selectorKind = targetElement?.kind?.take(22).orEmpty()
+      }
+      DiveAction.Enter -> {
+        actionKind = KIND_ENTER
+      }
+      is DiveAction.Swipe -> {
+        actionKind = KIND_SWIPE
+        extra = action.dir.take(12)
+      }
+      DiveAction.Back -> {
+        actionKind = KIND_BACK
+      }
+      else -> return false
+    }
+
+    val qKey = quantizeVec(ctx.queryVec)
+    val orders = listOf(1 to ctx.ngram1, 2 to ctx.ngram2, 3 to ctx.ngram3)
+    var wroteAny = false
+
+    synchronized(lock) {
+      for ((order, fp) in orders) {
+        var wroteInOrder = false
+        var weakestProtectedIdx = -1
+        var weakestProtectedRec: SlotRecord? = null
+        var weakestProtectedScore = Int.MAX_VALUE
+
+        for (head in HEAD_MODS.indices) {
+          val idx = slotIndex(fp, order, head)
+          val prev = readSlot(buf, idx)
+          val sameContext = prev != null && prev.fingerprint == fp && prev.order == order
+          val sameAction = sameContext &&
+            prev.actionKind == actionKind &&
+            prev.selectorId == selectorId &&
+            prev.selectorLabel == selectorLabel
+
+          if (sameAction) {
+            writeSlot(
+              buf = buf,
+              slotIdx = idx,
+              rec = SlotRecord(
+                fingerprint = fp,
+                order = order,
+                hits = min(30_000, prev.hits + 1),
+                failures = prev.failures / 2,
+                actionKind = actionKind,
+                postSigHash = if (postScreenHash != 0L) postScreenHash else prev.postSigHash,
+                qx = qx,
+                qy = qy,
+                keyVec = qKey,
+                selectorId = selectorId,
+                selectorKind = selectorKind,
+                selectorLabel = selectorLabel,
+                extra = extra,
+                macroNextFp = prev.macroNextFp,
+                macroNextOrder = prev.macroNextOrder,
+              ),
+            )
+            wroteInOrder = true
+            wroteAny = true
+            continue
+          }
+
+          val incumbentScore = if (prev == null) Int.MIN_VALUE else slotUtilityScore(prev.hits, prev.failures)
+          if (prev == null || incumbentScore < PROTECTED_UTILITY_FLOOR) {
+            writeSlot(
+              buf = buf,
+              slotIdx = idx,
+              rec = SlotRecord(
+                fingerprint = fp,
+                order = order,
+                hits = 1,
+                failures = 0,
+                actionKind = actionKind,
+                postSigHash = postScreenHash,
+                qx = qx,
+                qy = qy,
+                keyVec = qKey,
+                selectorId = selectorId,
+                selectorKind = selectorKind,
+                selectorLabel = selectorLabel,
+                extra = extra,
+                macroNextFp = 0L,
+                macroNextOrder = 0,
+              ),
+            )
+            wroteInOrder = true
+            wroteAny = true
+          } else if (!sameContext && incumbentScore < weakestProtectedScore) {
+            weakestProtectedScore = incumbentScore
+            weakestProtectedIdx = idx
+            weakestProtectedRec = prev
+          }
+        }
+
+        // TinyLFU gentle aging only when all 4 heads collided with protected routes
+        if (!wroteInOrder && weakestProtectedIdx >= 0 && weakestProtectedRec != null) {
+          writeSlot(
+            buf = buf,
+            slotIdx = weakestProtectedIdx,
+            rec = weakestProtectedRec.copy(hits = max(1, weakestProtectedRec.hits - 1)),
+          )
+        }
+      }
+    }
+    return wroteAny
+  }
+
+  /** Decay confidence when a Reflex or Text-Lane prediction fails to advance the UI. */
+  fun recordFailure(fp: Long, order: Int) {
+    if (fp == 0L || order !in 1..3) return
+    val buf = mmap ?: return
+    synchronized(lock) {
+      for (head in HEAD_MODS.indices) {
+        val idx = slotIndex(fp, order, head)
+        val prev = readSlotMatching(buf, idx, fp, order) ?: continue
+        writeSlot(
+          buf,
+          idx,
+          prev.copy(failures = min(30_000, prev.failures + 1)),
+        )
+      }
+    }
+  }
+
+  private data class LiveResolution(
+    val action: DiveAction,
+    val target: DiveElement?,
+    val liveScore: Float,
+    val hint: String,
+  )
+
+  private fun resolveLiveAction(
+    rec: SlotRecord,
+    ctx: EngramContext,
+    elements: List<DiveElement>,
+    focusedField: DiveElement?,
+    directTargets: List<DiveElement>,
+    screenW: Int,
+    screenH: Int,
+  ): LiveResolution? {
+    val w = screenW.coerceAtLeast(1)
+    val h = screenH.coerceAtLeast(1)
+    return when (rec.actionKind) {
+      KIND_TAP_TARGET -> {
+        val hit = directTargets.firstOrNull { it.enabled && it.actionable }
+          ?: directTargets.firstOrNull { it.enabled }
+          ?: return null
+        val kindBonus = if (rec.selectorKind.isEmpty() || hit.kind.equals(rec.selectorKind, true)) 1.0f else 0.88f
+        LiveResolution(
+          action = DiveAction.Tap(hit.index),
+          target = hit,
+          liveScore = kindBonus,
+          hint = "tap ${hit.index} (\"${hit.label}\")",
+        )
+      }
+      KIND_TAP_CHROME -> {
+        var best: DiveElement? = null
+        var bestScore = 0f
+        for (el in elements) {
+          if (!el.actionable || !el.enabled) continue
+          val idMatch = rec.selectorId.isNotEmpty() && el.identifier.equals(rec.selectorId, true)
+          val baseLabel = el.label.substringBefore(" \u00B7 ").trim()
+          val labelMatch = rec.selectorLabel.isNotEmpty() &&
+            (baseLabel.equals(rec.selectorLabel, true) || el.label.equals(rec.selectorLabel, true))
+          if (!idMatch && !labelMatch) continue
+          val kindMatch = rec.selectorKind.isEmpty() || el.kind.equals(rec.selectorKind, true)
+          val ex = el.cx * 1000 / w
+          val ey = el.cy * 1000 / h
+          val dist = (abs(ex - rec.qx) + abs(ey - rec.qy)).toFloat()
+          val spatial = (1f - (dist / 1200f)).coerceIn(0.65f, 1f)
+          val score = when {
+            idMatch && labelMatch -> 1.0f
+            idMatch && kindMatch -> 0.96f
+            labelMatch && kindMatch -> 0.92f
+            else -> 0.80f
+          } * spatial
+          if (score > bestScore) {
+            bestScore = score
+            best = el
+          }
+        }
+        val chosen = best ?: return null
+        val shown = chosen.label.ifBlank { chosen.identifier.ifBlank { chosen.kind } }
+        LiveResolution(
+          action = DiveAction.Tap(chosen.index),
+          target = chosen,
+          liveScore = bestScore,
+          hint = "tap ${chosen.index} (\"$shown\")",
+        )
+      }
+      KIND_TYPE_SLOT -> {
+        val field = focusedField ?: elements.firstOrNull { it.editable && it.enabled } ?: return null
+        if (ctx.payloadSlot.isBlank()) return null
+        if (field.value.trim().equals(ctx.payloadSlot.trim(), ignoreCase = true)) return null
+        val focusScore = if (focusedField != null) 0.98f else 0.72f
+        LiveResolution(
+          action = if (focusedField != null) DiveAction.Type(ctx.payloadSlot) else DiveAction.Tap(field.index),
+          target = field,
+          liveScore = focusScore,
+          hint = if (focusedField != null) "type \"${ctx.payloadSlot}\"" else "tap ${field.index} then type",
+        )
+      }
+      KIND_ENTER -> {
+        if (focusedField == null) return null
+        LiveResolution(
+          action = DiveAction.Enter,
+          target = focusedField,
+          liveScore = 0.96f,
+          hint = "enter",
+        )
+      }
+      KIND_SWIPE -> {
+        val dir = rec.extra.ifBlank { "up" }
+        LiveResolution(
+          action = DiveAction.Swipe(dir),
+          target = null,
+          liveScore = 0.88f,
+          hint = "swipe $dir",
+        )
+      }
+      KIND_BACK -> LiveResolution(
+        action = DiveAction.Back,
+        target = null,
+        liveScore = 0.90f,
+        hint = "back",
+      )
+      else -> null
+    }
+  }
+
+  /** Keep top-18 salient controls for Lane B Text-Only LLM turns (~65% prompt token savings). */
+  private fun pruneElementsForTextLane(
+    elements: List<DiveElement>,
+    priorTarget: DiveElement?,
+    directTargets: List<DiveElement>,
+    focusedField: DiveElement?,
+    queryVec: FloatArray,
+  ): List<DiveElement> {
+    if (elements.size <= 18) return elements
+    val mustKeep = LinkedHashSet<Int>()
+    priorTarget?.let { mustKeep.add(it.index) }
+    directTargets.take(4).forEach { mustKeep.add(it.index) }
+    elements.filter { it.editable }.take(3).forEach { mustKeep.add(it.index) }
+    if (focusedField != null) {
+      elements.filter {
+        val words = "${it.label} ${it.identifier}".lowercase()
+        "send" in words || "search" in words || "submit" in words || "go" in words || "done" in words
+      }.take(3).forEach { mustKeep.add(it.index) }
+    }
+
+    val scored = elements.filter { it.index !in mustKeep }.map { el ->
+      val vec = embedTextRms("${el.label} ${el.identifier} ${el.kind}")
+      val sim = dot(queryVec, vec) + (if (el.actionable) 0.25f else 0f)
+      el to sim
+    }.sortedByDescending { it.second }
+
+    val picked = LinkedHashSet<Int>()
+    picked.addAll(mustKeep)
+    for ((el, _) in scored) {
+      if (picked.size >= 18) break
+      picked.add(el.index)
+    }
+    return elements.filter { it.index in picked }
+  }
+
+  private fun extractVerbAndSlot(instruction: String): Pair<String, String> {
+    val clean = instruction.trim()
+    val lower = clean.lowercase()
+    val verb = when {
+      RE_VERB_SEND.containsMatchIn(lower) -> "send"
+      RE_VERB_SEARCH.containsMatchIn(lower) -> "search"
+      RE_VERB_NAV.containsMatchIn(lower) -> "navigate"
+      RE_VERB_TYPE.containsMatchIn(lower) -> "type"
+      RE_VERB_TOGGLE.containsMatchIn(lower) -> "toggle"
+      RE_VERB_BACK.containsMatchIn(lower) -> "back"
+      RE_VERB_SCROLL.containsMatchIn(lower) -> "scroll"
+      RE_VERB_TAP.containsMatchIn(lower) -> "tap"
+      RE_VERB_OPEN.containsMatchIn(lower) -> "open"
+      else -> "act"
+    }
+
+    val quoted = RE_QUOTED_SLOT.find(clean)
+      ?.groupValues?.getOrNull(1)?.trim().orEmpty()
+    if (quoted.isNotEmpty()) return verb to quoted
+
+    val saying = RE_SAYING_SLOT
+      .find(clean)?.groupValues?.getOrNull(1)?.trim()?.trimEnd('.', '!', '?').orEmpty()
+    val stripped = if (saying.isEmpty()) "" else saying
+      .replace(RE_SLOT_PRONOUN_PREFIX, "")
+      .trim()
+    return verb to stripped
+  }
+
+  private fun stripSlotPayload(instruction: String, slot: String): String {
+    if (slot.isBlank()) return instruction.lowercase()
+    return instruction.replace(slot, "{slot}", ignoreCase = true).lowercase()
+  }
+
+  private fun canonicalHistoryToken(entry: String): String {
+    val head = entry.substringBefore("->").trim().lowercase()
+    return when {
+      head.startsWith("open ") -> "open"
+      head.startsWith("tap ") || head.startsWith("tap_text ") -> "tap"
+      head.startsWith("tap_xy ") -> "tap_xy"
+      head.startsWith("type ") -> "type"
+      head.startsWith("enter") -> "enter"
+      head.startsWith("swipe ") -> head.take(10)
+      head.startsWith("back") -> "back"
+      else -> "other"
+    }
+  }
+
+  private fun normalizeTextForTrigrams(text: String): String {
+    if (text.isEmpty()) return ""
+    val sb = StringBuilder(text.length + 2)
+    sb.append(' ')
+    var prevSpace = true
+    for (ch in text) {
+      val keep = ch.isLetterOrDigit() || ch == '{' || ch == '}'
+      if (keep) {
+        sb.append(ch.lowercaseChar())
+        prevSpace = false
+      } else if (!prevSpace) {
+        sb.append(' ')
+        prevSpace = true
+      }
+    }
+    if (!prevSpace) sb.append(' ')
+    return if (sb.length <= 2) "" else sb.toString()
+  }
+
+  private fun embedTextRms(text: String): FloatArray {
+    val vec = FloatArray(VEC_DIM)
+    val padded = normalizeTextForTrigrams(text)
+    if (padded.isEmpty()) return vec
+    for (i in 0..(padded.length - 3).coerceAtLeast(0)) {
+      val end = min(padded.length, i + 3)
+      val h = strHash64Range(padded, i, end)
+      val bucket = ((h ushr 1) % VEC_DIM.toLong()).toInt()
+      val sign = if ((h and 1L) == 0L) 1f else -1f
+      vec[bucket] += sign
+    }
+    var meanSq = 0f
+    for (v in vec) meanSq += v * v
+    meanSq /= VEC_DIM.toFloat()
+    val invRms = 1f / sqrt(meanSq + 1e-5f)
+    for (i in vec.indices) vec[i] *= invRms
+    return vec
+  }
+
+  private fun quantizeVec(vec: FloatArray): ByteArray {
+    val out = ByteArray(VEC_DIM)
+    for (i in 0 until VEC_DIM) {
+      val scaled = (vec[i] * 42f).roundToInt().coerceIn(-127, 127)
+      out[i] = scaled.toByte()
+    }
+    return out
+  }
+
+  /** DeepSeek Engram Eq. (4): alpha = sigma(RMSNorm(q)^T RMSNorm(k) / sqrt(d)). */
+  private fun rmsDotGate(queryRms: FloatArray, keyQuant: ByteArray): Float {
+    val key = FloatArray(VEC_DIM)
+    var meanSq = 0f
+    for (i in 0 until VEC_DIM) {
+      val v = keyQuant[i].toFloat()
+      key[i] = v
+      meanSq += v * v
+    }
+    if (meanSq <= 1e-6f) return 0.5f
+    val invRms = 1f / sqrt(meanSq / VEC_DIM.toFloat() + 1e-5f)
+    var sum = 0f
+    for (i in 0 until VEC_DIM) {
+      sum += queryRms[i] * (key[i] * invRms)
+    }
+    val scaled = (sum / sqrt(VEC_DIM.toFloat())) * 1.8f
+    return (1f / (1f + exp(-scaled))).coerceIn(0f, 1f)
+  }
+
+  private fun dot(a: FloatArray, b: FloatArray): Float {
+    var s = 0f
+    for (i in 0 until min(a.size, b.size)) s += a[i] * b[i]
+    return s / VEC_DIM.toFloat()
+  }
+
+  internal fun slotIndex(fp: Long, order: Int, head: Int): Int {
+    val mult = HASH_MULTS[(order - 1).coerceIn(0, 2)][head]
+    val mixed = mix64(fp * mult) ushr 1
+    val mod = HEAD_MODS[head].toLong()
+    return HEAD_OFFSETS[head] + (mixed % mod).toInt()
+  }
+
+  private data class SlotRecord(
+    val fingerprint: Long,
+    val order: Int,
+    val hits: Int,
+    val failures: Int,
+    val actionKind: Byte,
+    val postSigHash: Long,
+    val qx: Int,
+    val qy: Int,
+    val keyVec: ByteArray,
+    val selectorId: String,
+    val selectorKind: String,
+    val selectorLabel: String,
+    val extra: String,
+    val macroNextFp: Long = 0L,
+    val macroNextOrder: Int = 0,
+  )
+
+  /** Fast 9-byte header probe: skips ByteArray/UTF-8 decoding on empty or non-matching slots. */
+  private fun readSlotMatching(
+    buf: MappedByteBuffer,
+    slotIdx: Int,
+    expectedFp: Long,
+    expectedOrder: Int,
+  ): SlotRecord? {
+    val base = HEADER_BYTES + slotIdx * SLOT_BYTES
+    val fp = buf.getLong(base)
+    if (fp != expectedFp) return null
+    val order = buf.get(base + 8).toInt()
+    if (order != expectedOrder) return null
+    return decodeSlotBody(buf, base, fp, order)
+  }
+
+  private fun readSlot(buf: MappedByteBuffer, slotIdx: Int): SlotRecord? {
+    val base = HEADER_BYTES + slotIdx * SLOT_BYTES
+    val fp = buf.getLong(base)
+    if (fp == 0L) return null
+    val order = buf.get(base + 8).toInt()
+    return decodeSlotBody(buf, base, fp, order)
+  }
+
+  private fun decodeSlotBody(
+    buf: MappedByteBuffer,
+    base: Int,
+    fp: Long,
+    order: Int,
+  ): SlotRecord? {
+    val kind = buf.get(base + 9)
+    if (kind == KIND_NONE || order !in 1..3) return null
+    val hits = buf.getShort(base + 10).toInt() and 0xFFFF
+    val failures = buf.getShort(base + 12).toInt() and 0xFFFF
+    val qx = buf.getShort(base + 14).toInt() and 0xFFFF
+    val qy = buf.getShort(base + 16).toInt() and 0xFFFF
+    val postHash = buf.getLong(base + 20)
+    val keyVec = ByteArray(VEC_DIM)
+    for (i in 0 until VEC_DIM) keyVec[i] = buf.get(base + 28 + i)
+    val selectorId = readFixedString(buf, base + 44, 48)
+    val selectorKind = readFixedString(buf, base + 92, 24)
+    val selectorLabel = readFixedString(buf, base + 116, 56)
+    val extra = readFixedString(buf, base + 172, 16)
+    val macroNextFp = buf.getLong(base + 188)
+    val macroNextOrder = buf.get(base + 196).toInt()
+    return SlotRecord(
+      fingerprint = fp,
+      order = order,
+      hits = hits,
+      failures = failures,
+      actionKind = kind,
+      postSigHash = postHash,
+      qx = qx,
+      qy = qy,
+      keyVec = keyVec,
+      selectorId = selectorId,
+      selectorKind = selectorKind,
+      selectorLabel = selectorLabel,
+      extra = extra,
+      macroNextFp = macroNextFp,
+      macroNextOrder = macroNextOrder,
+    )
+  }
+
+  private fun writeSlot(buf: MappedByteBuffer, slotIdx: Int, rec: SlotRecord) {
+    val base = HEADER_BYTES + slotIdx * SLOT_BYTES
+    val raw = ByteArray(SLOT_BYTES)
+    val tmp = ByteBuffer.wrap(raw).order(ByteOrder.LITTLE_ENDIAN)
+    tmp.putLong(0, rec.fingerprint)
+    tmp.put(8, rec.order.toByte())
+    tmp.put(9, rec.actionKind)
+    tmp.putShort(10, rec.hits.coerceIn(0, 32_767).toShort())
+    tmp.putShort(12, rec.failures.coerceIn(0, 32_767).toShort())
+    tmp.putShort(14, rec.qx.coerceIn(0, 1000).toShort())
+    tmp.putShort(16, rec.qy.coerceIn(0, 1000).toShort())
+    tmp.putLong(20, rec.postSigHash)
+    for (i in 0 until VEC_DIM) tmp.put(28 + i, rec.keyVec[i])
+    writeFixedString(raw, 44, 48, rec.selectorId)
+    writeFixedString(raw, 92, 24, rec.selectorKind)
+    writeFixedString(raw, 116, 56, rec.selectorLabel)
+    writeFixedString(raw, 172, 16, rec.extra)
+    tmp.putLong(188, rec.macroNextFp)
+    tmp.put(196, rec.macroNextOrder.coerceIn(0, 3).toByte())
+    buf.position(base)
+    buf.put(raw)
+    headerFps[slotIdx] = rec.fingerprint
+    headerOrders[slotIdx] = rec.order.toByte()
+  }
+
+  private fun readFixedString(buf: MappedByteBuffer, offset: Int, cap: Int): String {
+    val len = (buf.get(offset).toInt() and 0xFF).coerceIn(0, cap - 1)
+    if (len == 0) return ""
+    val bytes = ByteArray(len)
+    for (i in 0 until len) bytes[i] = buf.get(offset + 1 + i)
+    return String(bytes, Charsets.UTF_8)
+  }
+
+  private fun writeFixedString(dest: ByteArray, offset: Int, cap: Int, value: String) {
+    val bytes = value.toByteArray(Charsets.UTF_8)
+    val len = min(bytes.size, max(0, cap - 1))
+    dest[offset] = len.toByte()
+    System.arraycopy(bytes, 0, dest, offset + 1, len)
+  }
+
+  private fun strHash64(s: String): Long = strHash64Range(s, 0, s.length)
+
+  private fun strHash64Lower(s: String, limit: Int): Long {
+    var h = -3750763034362895579L
+    val end = min(s.length, limit)
+    for (i in 0 until end) {
+      h = (h xor s[i].lowercaseChar().code.toLong()) * 1099511628211L
+    }
+    return mix64(h)
+  }
+
+  private fun strHash64Range(s: String, start: Int, endExclusive: Int): Long {
+    var h = -3750763034362895579L
+    for (i in start until endExclusive) {
+      h = (h xor s[i].code.toLong()) * 1099511628211L
+    }
+    return mix64(h)
+  }
+
+  private fun mix64(z0: Long): Long {
+    var z = z0
+    z = (z xor (z ushr 30)) * -4658895280553007687L
+    z = (z xor (z ushr 27)) * -7723592293110705685L
+    return z xor (z ushr 31)
+  }
+}

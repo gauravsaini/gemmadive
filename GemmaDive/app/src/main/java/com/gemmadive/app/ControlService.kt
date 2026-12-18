@@ -1,0 +1,1577 @@
+package com.gemmadive.app
+
+import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.AccessibilityServiceInfo
+import android.accessibilityservice.GestureDescription
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Rect
+import android.graphics.RectF
+import android.graphics.Typeface
+import android.os.Build
+import android.os.SystemClock
+import android.util.Log
+import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityManager
+import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityWindowInfo
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.min
+
+private const val TAG = "ControlService"
+
+data class DiveElement(
+  val index: Int,
+  val kind: String,
+  val label: String,
+  val cx: Int,
+  val cy: Int,
+  val editable: Boolean = false,
+  val clickable: Boolean = false,
+  val scrollable: Boolean = false,
+  val checked: Boolean? = null,
+  val enabled: Boolean = true,
+  val value: String = "",
+  val left: Int = cx,
+  val top: Int = cy,
+  val right: Int = cx,
+  val bottom: Int = cy,
+  val identifier: String = "",
+) {
+  val actionable: Boolean get() = editable || clickable || checked != null
+  val area: Long
+    get() = (right - left + 1).coerceAtLeast(1).toLong() *
+      (bottom - top + 1).coerceAtLeast(1).toLong()
+}
+
+/**
+ * Thread-safe, unit-testable AccessibilityEvent settle notifier.
+ * Increments a monotonic sequence counter on every external window/content change.
+ * Callers suspend via `awaitChangeAfter(seq, timeoutMs)` instead of fixed polling sleeps.
+ */
+class SettleSignal {
+  private val counter = java.util.concurrent.atomic.AtomicLong(0L)
+  private val lock = Any()
+  private var waiters = mutableListOf<kotlinx.coroutines.CompletableDeferred<Long>>()
+
+  fun seq(): Long = counter.get()
+
+  fun notifyEvent(): Long {
+    val next = counter.incrementAndGet()
+    val toComplete: List<kotlinx.coroutines.CompletableDeferred<Long>>
+    synchronized(lock) {
+      if (waiters.isEmpty()) return next
+      toComplete = waiters
+      waiters = mutableListOf()
+    }
+    for (w in toComplete) w.complete(next)
+    return next
+  }
+
+  suspend fun awaitChangeAfter(afterSeq: Long, timeoutMs: Long): Long? {
+    val cur = counter.get()
+    if (cur > afterSeq) return cur
+    if (timeoutMs <= 0L) return null
+    val deferred = kotlinx.coroutines.CompletableDeferred<Long>()
+    synchronized(lock) {
+      val now = counter.get()
+      if (now > afterSeq) return now
+      waiters.add(deferred)
+    }
+    return try {
+      kotlinx.coroutines.withTimeoutOrNull(timeoutMs) { deferred.await() }
+    } finally {
+      synchronized(lock) { waiters.remove(deferred) }
+    }
+  }
+}
+
+/**
+ * Pure, unit-testable detector for real user takeover (any tap or keyboard input).
+ * Filters out our own injected actions/gestures/text commits using per-type grace windows.
+ */
+object UserInterventionDetector {
+  const val OWN_TOUCH_GRACE_MS = 260L
+  const val OWN_CLICK_GRACE_MS = 380L
+  const val OWN_TYPE_GRACE_MS = 450L
+
+  // Mirror AccessibilityEvent constants so pure JVM unit tests need no Android stub.
+  const val EVENT_TOUCH_START = 0x00200000
+  const val EVENT_VIEW_CLICKED = 0x00000001
+  const val EVENT_VIEW_TEXT_CHANGED = 0x00000010
+
+  fun shouldStopChainForEvent(
+    eventType: Int,
+    nowElapsed: Long,
+    lastOwnGestureElapsed: Long,
+    lastOwnActionElapsed: Long,
+    lastOwnTypeElapsed: Long,
+    isOwnPackage: Boolean,
+    isChainActive: Boolean,
+  ): Boolean {
+    if (!isChainActive) return false
+    return when (eventType) {
+      EVENT_TOUCH_START -> nowElapsed - lastOwnGestureElapsed > OWN_TOUCH_GRACE_MS
+      EVENT_VIEW_CLICKED -> !isOwnPackage && (nowElapsed - lastOwnActionElapsed > OWN_CLICK_GRACE_MS)
+      EVENT_VIEW_TEXT_CHANGED -> !isOwnPackage && (nowElapsed - lastOwnTypeElapsed > OWN_TYPE_GRACE_MS)
+      else -> false
+    }
+  }
+}
+
+/** On-device phone control: screenshot + element tree (observe), A11y actions + gestures (perform). */
+class ControlService : AccessibilityService() {
+
+  private val settleSignal = SettleSignal()
+  private var touchIndicator: TouchIndicator? = null
+  private var statusPill: StatusPillOverlay? = null
+  private val prefetchExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+    Thread(r, "DiveSpeculativeTree").apply { isDaemon = true }
+  }
+  @Volatile private var lastOwnActionElapsed = 0L
+  @Volatile private var lastOwnTypeElapsed = 0L
+  @Volatile private var lastGestureDispatchElapsed = 0L
+  @Volatile private var lastManualUserClickElapsed = 0L
+
+  private val recentPkgs = ArrayDeque<String>()
+  private fun noteOpened(pkg: String) {
+    recentPkgs.remove(pkg)
+    recentPkgs.addFirst(pkg)
+    while (recentPkgs.size > 8) recentPkgs.removeLast()
+  }
+
+  private fun markOwnAction() {
+    lastOwnActionElapsed = SystemClock.elapsedRealtime()
+    SpeculativeTreeCache.invalidate()
+  }
+
+  /** Fast O(1) active window token (<0.05ms, zero A11y subtree walk) for speculative cache hits. */
+  fun quickWindowToken(): String {
+    val root = rootInActiveWindow ?: return ""
+    val pkg = root.packageName?.toString().orEmpty()
+    if (pkg.isEmpty() || pkg == packageName) return ""
+    return "$pkg|${root.windowId}"
+  }
+
+  /** Pre-compute A11y tree + canonical screen hash asynchronously while user is still speaking. */
+  fun prefetchSpeculativeAsync() {
+    val epoch = SpeculativeTreeCache.tryAcquirePrefetchSlot() ?: return
+    try {
+      prefetchExecutor.execute {
+        try {
+          if (SpeculativeTreeCache.currentEpoch != epoch) return@execute
+          val tok = quickWindowToken()
+          if (tok.isEmpty()) return@execute
+          val pkg = tok.substringBefore('|')
+          val w = screenWidth
+          val h = screenHeight
+          val els = collectElements()
+          if (els.isEmpty() || SpeculativeTreeCache.currentEpoch != epoch) return@execute
+          val focused = focusedEditable()
+          val tokAfter = quickWindowToken()
+          if (tokAfter != tok) return@execute
+          val hash = UiEngram.canonicalScreenHash(pkg, els, w, h)
+          SpeculativeTreeCache.storeIfEpochMatches(
+            expectedEpoch = epoch,
+            snapshot = SpeculativeSnapshot(
+              pkg = pkg,
+              windowToken = tok,
+              elements = els,
+              focused = focused,
+              screenHash = hash,
+              screenW = w,
+              screenH = h,
+              capturedAtMs = SystemClock.elapsedRealtime(),
+            ),
+          )
+        } catch (_: Exception) {}
+      }
+    } catch (_: Exception) {}
+  }
+
+  data class ObservedTree(
+    val elements: List<DiveElement>,
+    val focused: DiveElement?,
+    val precomputedScreenHash: Long?,
+    val fromSpeculativeCache: Boolean,
+  )
+
+  /** Consume speculative partial-speech tree snapshot if valid, otherwise walk live A11y tree. */
+  fun observeTreeFast(): ObservedTree {
+    val tok = quickWindowToken()
+    val hit = if (tok.isNotEmpty()) SpeculativeTreeCache.consumeIfFresh(tok) else null
+    if (hit != null) {
+      return ObservedTree(
+        elements = hit.elements,
+        focused = hit.focused,
+        precomputedScreenHash = hit.screenHash,
+        fromSpeculativeCache = true,
+      )
+    }
+    return ObservedTree(
+      elements = treeSnapshot(),
+      focused = focusedEditable(),
+      precomputedScreenHash = null,
+      fromSpeculativeCache = false,
+    )
+  }
+
+  /** Joyride + Freefall "Your input wins": true if a real physical touch started since `sinceElapsed`. */
+  fun didUserInterveneSince(sinceElapsed: Long): Boolean =
+    lastManualUserClickElapsed > sinceElapsed
+
+  override fun onServiceConnected() {
+    instance = this
+    touchIndicator = TouchIndicator(this)
+    statusPill = StatusPillOverlay(this).also { it.start() }
+    DiveWidgetProvider.refresh(this)
+    Log.i(TAG, "connected")
+    Thread { try { appIndex = buildAppIndex() } catch (_: Exception) {} }.start()
+  }
+
+  override fun onUnbind(intent: Intent?): Boolean {
+    Log.i(TAG, "unbound")
+    touchIndicator?.destroy()
+    touchIndicator = null
+    statusPill?.destroy()
+    statusPill = null
+    if (instance === this) instance = null
+    DiveWidgetProvider.refresh(this)
+    return super.onUnbind(intent)
+  }
+
+  override fun onDestroy() {
+    Log.i(TAG, "destroyed")
+    SpeculativeTreeCache.invalidate()
+    try { prefetchExecutor.shutdownNow() } catch (_: Exception) {}
+    touchIndicator?.destroy()
+    touchIndicator = null
+    statusPill?.destroy()
+    statusPill = null
+    if (instance === this) instance = null
+    DiveWidgetProvider.refresh(this)
+    super.onDestroy()
+  }
+
+  override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+    if (event == null) return
+    val eventType = event.eventType
+    val eventPkg = event.packageName?.toString()
+    val isOwnPkg = eventPkg == packageName
+    val now = SystemClock.elapsedRealtime()
+    val chainActive = VoiceBus.busy || CommandChainRunner.queuedCount() > 0
+
+    if (UserInterventionDetector.shouldStopChainForEvent(
+        eventType = eventType,
+        nowElapsed = now,
+        lastOwnGestureElapsed = lastGestureDispatchElapsed,
+        lastOwnActionElapsed = lastOwnActionElapsed,
+        lastOwnTypeElapsed = lastOwnTypeElapsed,
+        isOwnPackage = isOwnPkg,
+        isChainActive = chainActive,
+      )
+    ) {
+      lastManualUserClickElapsed = now
+      SpeculativeTreeCache.invalidate()
+      val reason = if (eventType == AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED) {
+        "stopped (keyboard takeover)"
+      } else {
+        "stopped (user tap takeover)"
+      }
+      Log.i(TAG, "$reason event=$eventType pkg=${eventPkg ?: "?"}")
+      CommandChainRunner.stopAll(reason)
+      return
+    }
+
+    when (eventType) {
+      AccessibilityEvent.TYPE_TOUCH_INTERACTION_START -> {
+        // Ignore our own injected dispatchGesture strokes; real finger touch yields control immediately.
+        if (now - lastGestureDispatchElapsed > UserInterventionDetector.OWN_TOUCH_GRACE_MS) {
+          lastManualUserClickElapsed = now
+          SpeculativeTreeCache.invalidate()
+        }
+      }
+      AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED,
+      AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED -> {
+        if (eventPkg != null && !isOwnPkg) {
+          settleSignal.notifyEvent()
+        }
+      }
+    }
+  }
+
+  override fun onInterrupt() {}
+
+  @Volatile private var lastShotFailureCode = 0
+
+  /** Fast CPU-only accessibility tree observation (~5ms, zero screenshot) for UI-Engram lanes A/B & InstantGrammar. */
+  fun treeSnapshot(): List<DiveElement> = collectElements()
+
+  /** Capture screenshot via FrameRing 96x60 ChangeGate and draw Set-of-Mark yellow badges matching `els`. */
+  suspend fun captureAnnotated(els: List<DiveElement>): Bitmap? {
+    touchIndicator?.setHiddenForCapture(true)
+    statusPill?.setHiddenForCapture(true)
+    try {
+      val sig = uiSignature()
+      FrameRing.reuseIfFresh(sig)?.let { cached ->
+        lastShotW = cached.width
+        lastShotH = cached.height
+        return annotate(cached, els)
+      }
+      var bmp = takeShot()
+      if (bmp == null && lastShotFailureCode == 3) {
+        kotlinx.coroutines.delay(280)
+        bmp = takeShot()
+      }
+      if (bmp != null) {
+        lastShotW = bmp.width
+        lastShotH = bmp.height
+        FrameRing.pushAndClone(bmp, sig)
+        PerfAnalytics.current()?.setVisualDiff(FrameRing.lastVisualDiffPct)
+      }
+      return bmp?.let { annotate(it, els) }
+    } finally {
+      touchIndicator?.setHiddenForCapture(false)
+      statusPill?.setHiddenForCapture(false)
+    }
+  }
+
+  suspend fun snapshot(): Pair<Bitmap?, List<DiveElement>> {
+    val els = treeSnapshot()
+    val marked = captureAnnotated(els)
+    Log.d(TAG, "snapshot: ${els.size} elements (${els.count { it.actionable }} actionable)")
+    return marked to els
+  }
+
+  val screenWidth: Int
+    get() = lastShotW.takeIf { it > 0 }
+      ?: getSystemService(android.view.WindowManager::class.java)
+        ?.maximumWindowMetrics?.bounds?.width()?.takeIf { it > 0 }
+      ?: resources.displayMetrics.widthPixels.takeIf { it > 0 } ?: 1080
+  val screenHeight: Int
+    get() = lastShotH.takeIf { it > 0 }
+      ?: getSystemService(android.view.WindowManager::class.java)
+        ?.maximumWindowMetrics?.bounds?.height()?.takeIf { it > 0 }
+      ?: resources.displayMetrics.heightPixels.takeIf { it > 0 } ?: 2400
+
+  private suspend fun takeShot(): Bitmap? {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
+    return kotlinx.coroutines.suspendCancellableCoroutine { cont ->
+      takeScreenshot(
+        android.view.Display.DEFAULT_DISPLAY,
+        mainExecutor,
+        object : TakeScreenshotCallback {
+          override fun onSuccess(result: ScreenshotResult) {
+            lastShotFailureCode = 0
+            val bmp = Bitmap.wrapHardwareBuffer(result.hardwareBuffer, result.colorSpace)
+              ?.copy(Bitmap.Config.ARGB_8888, false)
+            result.hardwareBuffer.close()
+            if (bmp != null && isBlank(bmp)) {
+              Log.w(TAG, "screenshot blank (secure window?) — sending null")
+              cont.resume(null, null)
+            } else cont.resume(bmp, null)
+          }
+          override fun onFailure(code: Int) {
+            lastShotFailureCode = code
+            Log.w(TAG, "screenshot failed: $code")
+            cont.resume(null, null)
+          }
+        },
+      )
+    }
+  }
+
+  private fun isBlank(bmp: Bitmap): Boolean {
+    var brightest = 0
+    val w = bmp.width; val h = bmp.height
+    var y = 0
+    while (y < h) {
+      var x = 0
+      while (x < w) {
+        val px = bmp.getPixel(x, y)
+        val b = maxOf(px shr 16 and 0xFF, px shr 8 and 0xFF, px and 0xFF)
+        if (b > brightest) brightest = b
+        if (brightest > 12) return false
+        x += maxOf(1, w / 24)
+      }
+      y += maxOf(1, h / 24)
+    }
+    return true
+  }
+
+  fun foregroundLabel(): String {
+    val root = rootInActiveWindow ?: return "unknown"
+    val pkg = root.packageName?.toString() ?: return "unknown"
+    return try {
+      val pm = packageManager
+      pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)).toString()
+    } catch (_: Exception) { pkg }
+  }
+
+  private val actionableKinds = setOf(
+    "button", "imagebutton", "materialbutton", "checkbox", "switch",
+    "radiobutton", "togglebutton", "tab", "edittext", "autocompletetextview",
+    "multiautocompletetextview", "searchview", "seekbar", "spinner",
+  )
+
+  private fun cleanText(raw: String?, maxLen: Int): String {
+    val oneLine = raw?.replace('\n', ' ')?.replace(Regex("\\s+"), " ")?.trim().orEmpty()
+    return if (oneLine.length <= maxLen) oneLine
+    else oneLine.take(maxLen - 1).trimEnd() + "\u2026"
+  }
+
+  private fun firstNonBlank(vararg values: String): String =
+    values.firstOrNull { it.isNotBlank() }.orEmpty()
+
+  private fun normalizeMatch(raw: String): String =
+    raw.lowercase().replace(Regex("[^\\p{L}\\p{N}]+"), " ").trim()
+
+  private val timestampLike = Regex("^\\d{1,2}:\\d{2}(?:\\s*[ap]m)?$", RegexOption.IGNORE_CASE)
+
+  private fun descendantSummary(node: AccessibilityNodeInfo): String {
+    val parts = mutableListOf<String>()
+    fun walk(cur: AccessibilityNodeInfo, depth: Int) {
+      if (depth >= 4 || parts.size >= 3) return
+      for (i in 0 until cur.childCount) {
+        if (parts.size >= 3) break
+        val child = cur.getChild(i) ?: continue
+        if (!child.isVisibleToUser) continue
+        if (!child.isEditable) {
+          val t = cleanText((child.text ?: child.contentDescription)?.toString(), 48)
+          if (t.isNotEmpty() && !timestampLike.matches(t) &&
+            parts.none { it.equals(t, ignoreCase = true) }
+          ) {
+            parts.add(t)
+          }
+        }
+        walk(child, depth + 1)
+      }
+    }
+    walk(node, 0)
+    if (parts.isEmpty()) return ""
+    val primary = parts.firstOrNull { it.length >= 3 && it.any(Char::isLetter) } ?: parts.first()
+    val secondary = parts.firstOrNull { it !== primary && it.length >= 2 }
+    return cleanText(if (secondary != null) "$primary \u00B7 $secondary" else primary, 68)
+  }
+
+  private fun isDeviceInteractiveAndUnlocked(): Boolean {
+    val km = getSystemService(android.app.KeyguardManager::class.java)
+    val pm = getSystemService(android.os.PowerManager::class.java)
+    if (km?.isKeyguardLocked == true) return false
+    if (pm?.isInteractive == false) return false
+    return true
+  }
+
+  private fun activeRoots(): List<AccessibilityNodeInfo> {
+    if (!isDeviceInteractiveAndUnlocked()) return emptyList()
+    val roots = mutableListOf<AccessibilityNodeInfo>()
+    val seen = mutableSetOf<Int>()
+    fun add(node: AccessibilityNodeInfo?, windowType: Int = AccessibilityWindowInfo.TYPE_APPLICATION) {
+      if (node == null) return
+      val pkg = node.packageName?.toString()
+      val isSysPanel = pkg == "com.android.systemui" && NavigationGuard.isSystemNavigationPanel(node)
+      if (!NavigationGuard.isWindowAllowed(windowType, pkg, packageName, isSysPanel)) return
+      val id = node.windowId
+      if (id >= 0 && !seen.add(id)) return
+      roots.add(node)
+    }
+    rootInActiveWindow?.let { active ->
+      val activePkg = active.packageName?.toString()
+      val type = if (activePkg == "com.android.systemui") AccessibilityWindowInfo.TYPE_SYSTEM
+      else AccessibilityWindowInfo.TYPE_APPLICATION
+      add(active, type)
+    }
+    try {
+      for (window in windows) {
+        if (window.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD) continue
+        if (window.id in seen) continue
+        val root = window.root ?: continue
+        add(root, window.type)
+      }
+    } catch (_: Exception) {}
+    return roots
+  }
+
+  private fun collectElements(limit: Int = 96, includeText: Boolean = true): List<DiveElement> {
+    val interactive = mutableListOf<DiveElement>()
+    val textOnly = mutableListOf<DiveElement>()
+    val seen = mutableSetOf<String>()
+    val visited = intArrayOf(0)
+    val sw = screenWidth
+    val sh = screenHeight
+    val screenArea = sw.toLong().coerceAtLeast(1L) * sh.toLong().coerceAtLeast(1L)
+
+    for (root in activeRoots()) {
+      walkNode(root, interactive, textOnly, seen, false, visited, includeText, sw, sh, screenArea)
+      if (visited[0] >= 900) break
+    }
+
+    val chosen = mutableListOf<DiveElement>()
+    chosen += interactive.take(limit)
+    if (includeText && chosen.size < limit) {
+      val room = limit - chosen.size
+      chosen += if (textOnly.size > room) textOnly.takeLast(room) else textOnly
+    }
+    return chosen
+      .sortedWith(compareBy<DiveElement> { it.top / 28 }.thenBy { it.left })
+      .take(limit)
+      .mapIndexed { i, element -> element.copy(index = i + 1) }
+  }
+
+  private fun walkNode(
+    node: AccessibilityNodeInfo,
+    interactive: MutableList<DiveElement>,
+    textOnly: MutableList<DiveElement>,
+    seen: MutableSet<String>,
+    insideActionable: Boolean,
+    visited: IntArray,
+    includeText: Boolean,
+    sw: Int,
+    sh: Int,
+    screenArea: Long,
+  ) {
+    if (visited[0]++ >= 900) return
+    if (node.packageName?.toString() == packageName) return
+    if (!node.isVisibleToUser) return
+
+    val rawBounds = Rect()
+    node.getBoundsInScreen(rawBounds)
+    val left = max(0, rawBounds.left)
+    val top = max(0, rawBounds.top)
+    val right = min(sw, rawBounds.right)
+    val bottom = min(sh, rawBounds.bottom)
+    if (right - left < 4 || bottom - top < 4 || left >= sw || top >= sh) return
+
+    val kind = (node.className?.toString() ?: "").substringAfterLast('.').ifEmpty { "View" }
+    val editable = node.isEditable
+    val clickable = node.isClickable || editable || node.isCheckable ||
+      kind.lowercase() in actionableKinds
+    val scrollable = node.isScrollable
+    val checked = if (node.isCheckable) node.isChecked else null
+    val text = cleanText(node.text?.toString(), 64)
+    val desc = cleanText(node.contentDescription?.toString(), 48)
+    val hint = cleanText(node.hintText?.toString(), 48)
+    val state = if (Build.VERSION.SDK_INT >= 30) {
+      cleanText(node.stateDescription?.toString(), 24)
+    } else ""
+    val identifier = (node.viewIdResourceName ?: "").substringAfterLast('/').take(32)
+
+    if (clickable) {
+      val base = if (editable) {
+        firstNonBlank(hint, desc, state, "Text field")
+      } else {
+        firstNonBlank(desc, text, descendantSummary(node), state)
+      }
+      val shown = when {
+        checked == null -> base
+        base.isEmpty() -> "Toggle (${if (checked) "on" else "off"})"
+        base.endsWith("(on)") || base.endsWith("(off)") -> base
+        else -> "$base (${if (checked) "on" else "off"})"
+      }
+      val isSensitive = editable && DiveInputEditor.isSensitiveNode(node)
+      val value = if (editable && !isSensitive && text.isNotEmpty() && text != hint && text != desc) text else ""
+      val element = DiveElement(
+        index = 0,
+        kind = kind,
+        label = shown,
+        cx = (left + right) / 2,
+        cy = (top + bottom) / 2,
+        editable = editable,
+        clickable = clickable,
+        scrollable = scrollable,
+        checked = checked,
+        enabled = node.isEnabled,
+        value = value,
+        left = left,
+        top = top,
+        right = right,
+        bottom = bottom,
+        identifier = identifier,
+      )
+      val fullScreenBlank = shown.isBlank() && element.area * 100 > screenArea * 85
+      val key = "a|${kind.lowercase()}|${normalizeMatch(shown)}|" +
+        "${left / 10}|${top / 10}|${right / 10}|${bottom / 10}"
+      if (!fullScreenBlank && seen.add(key)) interactive.add(element)
+    } else if (includeText && !insideActionable) {
+      val shown = firstNonBlank(text, desc, state)
+      if (shown.isNotEmpty()) {
+        val key = "t|${normalizeMatch(shown)}|${left / 10}|${top / 10}|${right / 10}|${bottom / 10}"
+        if (seen.add(key)) {
+          textOnly.add(
+            DiveElement(
+              index = 0,
+              kind = kind,
+              label = shown,
+              cx = (left + right) / 2,
+              cy = (top + bottom) / 2,
+              scrollable = scrollable,
+              enabled = node.isEnabled,
+              left = left,
+              top = top,
+              right = right,
+              bottom = bottom,
+              identifier = identifier,
+            )
+          )
+        }
+      }
+    }
+
+    val childInside = insideActionable || clickable
+    for (i in 0 until node.childCount) {
+      if (visited[0] >= 900) break
+      node.getChild(i)?.let {
+        walkNode(it, interactive, textOnly, seen, childInside, visited, includeText, sw, sh, screenArea)
+      }
+    }
+  }
+
+  /**
+   * 720p Downscaled Set-of-Mark Annotation (Lane C -40% ViT Prefill & -65% JPEG bytes):
+   * Scales high-DPI native captures (e.g. 1440x3120 -> 720x1560) BEFORE drawing crisp
+   * cyan boxes and yellow numbered badges so badge digits remain sharp without downscale blur.
+   */
+  private fun annotate(source: Bitmap, els: List<DiveElement>): Bitmap {
+    val srcW = source.width.coerceAtLeast(1)
+    val srcH = source.height.coerceAtLeast(1)
+    val (dstW, dstH) = computeSomDimensions(srcW, srcH, SOM_MAX_SHORT_EDGE)
+    val copy = try {
+      if (dstW != srcW || dstH != srcH) {
+        val scaled = Bitmap.createScaledBitmap(source, dstW, dstH, true)
+        if (scaled.isMutable && scaled.config == Bitmap.Config.ARGB_8888) {
+          scaled
+        } else {
+          val mutable = scaled.copy(Bitmap.Config.ARGB_8888, true)
+          if (scaled !== source) try { scaled.recycle() } catch (_: Exception) {}
+          mutable
+        }
+      } else {
+        source.copy(Bitmap.Config.ARGB_8888, true)
+      }
+    } catch (_: Exception) {
+      null
+    } ?: return source
+    if (copy !== source) {
+      try { source.recycle() } catch (_: Exception) {}
+    }
+    val sx = dstW.toFloat() / srcW.toFloat()
+    val sy = dstH.toFloat() / srcH.toFloat()
+    val canvas = Canvas(copy)
+    val outline = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+      style = Paint.Style.STROKE
+      strokeWidth = (dstW / 240f).coerceIn(2.5f, 4.5f)
+      color = Color.rgb(0, 229, 255)
+    }
+    val badgeFill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+      style = Paint.Style.FILL
+      color = Color.rgb(255, 214, 0)
+    }
+    val badgeStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+      style = Paint.Style.STROKE
+      strokeWidth = 2.0f
+      color = Color.BLACK
+    }
+    val numberPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+      color = Color.BLACK
+      textSize = (dstW / 32f).coerceIn(20f, 34f)
+      typeface = Typeface.DEFAULT_BOLD
+    }
+    val fm = numberPaint.fontMetrics
+    val badgeHeight = fm.descent - fm.ascent + 9f
+    for (el in els) {
+      if (!el.actionable) continue
+      val l = (el.left * sx).coerceIn(0f, (dstW - 1).toFloat())
+      val t = (el.top * sy).coerceIn(0f, (dstH - 1).toFloat())
+      val r = (el.right * sx).coerceIn(0f, dstW.toFloat())
+      val b = (el.bottom * sy).coerceIn(0f, dstH.toFloat())
+      canvas.drawRect(l, t, r, b, outline)
+      val label = el.index.toString()
+      val badgeWidth = numberPaint.measureText(label) + 11f
+      val bx = min(l, (dstW - badgeWidth).coerceAtLeast(0f))
+      val by = if (t - badgeHeight >= 0f) t - badgeHeight else t + 2f
+      val rect = RectF(bx, by, bx + badgeWidth, by + badgeHeight)
+      canvas.drawRoundRect(rect, 6f, 6f, badgeFill)
+      canvas.drawRoundRect(rect, 6f, 6f, badgeStroke)
+      canvas.drawText(label, bx + 5.5f, by - fm.ascent + 4.5f, numberPaint)
+    }
+    return copy
+  }
+
+  /**
+   * Freefall Background-Mode Accessibility-First Click:
+   * Tries direct `AccessibilityNodeInfo.ACTION_CLICK` (0ms, immune to coordinate drift)
+   * on the matched live node first, falling back to `tap(cx, cy)` 50ms screen gesture.
+   */
+  fun clickElement(el: DiveElement): Boolean {
+    markOwnAction()
+    val display = el.label.substringBefore(" \u00B7 ").ifBlank { el.identifier.ifBlank { el.kind } }
+    CompanionStatus.reportAction("Tap \"$display\"")
+    val node = findLiveNodeForElement(el)
+    if (node != null) {
+      touchIndicator?.tap(el.cx.toFloat(), el.cy.toFloat())
+      if (el.editable) {
+        node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+        val clicked = node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+        if (clicked && awaitFocusedEditable(140) != null) return true
+      } else if (node.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+        return true
+      }
+    }
+    return tap(el.cx.toFloat(), el.cy.toFloat())
+  }
+
+  private fun findLiveNodeForElement(el: DiveElement): AccessibilityNodeInfo? {
+    var best: AccessibilityNodeInfo? = null
+    var bestScore = 0
+    val targetTitle = el.label.substringBefore(" \u00B7 ").trim().lowercase()
+    for (root in activeRoots()) {
+      val stack = ArrayDeque<AccessibilityNodeInfo>()
+      stack.add(root)
+      var visited = 0
+      while (stack.isNotEmpty() && visited++ < 700) {
+        val n = stack.removeLast()
+        if (!n.isVisibleToUser || !n.isEnabled) continue
+        if (n.isClickable || n.isEditable || n.isCheckable) {
+          val r = Rect()
+          n.getBoundsInScreen(r)
+          val containsCenter = el.cx in r.left..r.right && el.cy in r.top..r.bottom
+          val id = (n.viewIdResourceName ?: "").substringAfterLast('/')
+          val idHit = el.identifier.isNotEmpty() && id.equals(el.identifier, ignoreCase = true)
+          val rawText = cleanText((n.contentDescription ?: n.text)?.toString(), 64).lowercase()
+          val textHit = targetTitle.isNotEmpty() &&
+            (rawText == targetTitle || rawText.contains(targetTitle) ||
+              descendantSummary(n).lowercase().startsWith(targetTitle))
+          val dist = abs(r.centerX() - el.cx) + abs(r.centerY() - el.cy)
+          if (containsCenter || (idHit && dist < 240) || (textHit && dist < 220)) {
+            val score = (if (idHit) 400 else 0) +
+              (if (textHit) 350 else 0) +
+              (if (containsCenter) 250 else 0) -
+              (dist / 2)
+            if (score > bestScore) {
+              bestScore = score
+              best = n
+            }
+          }
+        }
+        for (i in 0 until n.childCount) n.getChild(i)?.let { stack.add(it) }
+      }
+    }
+    return best
+  }
+
+  fun tap(x: Float, y: Float): Boolean {
+    markOwnAction()
+    touchIndicator?.tap(x, y)
+    return gesture(path(x, y, x, y), 50)
+  }
+
+  fun swipe(dir: String, w: Int, h: Int, fraction: Float = 1.0f): Boolean {
+    markOwnAction()
+    val cx = w / 2f
+    val cy = h / 2f
+    val span = (0.30f * fraction.coerceIn(0.25f, 1.0f))
+    val (sx, sy, ex, ey) = when (dir) {
+      "up" -> listOf(cx, h * (0.5f + span), cx, h * (0.5f - span))
+      "down" -> listOf(cx, h * (0.5f - span), cx, h * (0.5f + span))
+      "left" -> listOf(w * (0.5f + span), cy, w * (0.5f - span), cy)
+      else -> listOf(w * (0.5f - span), cy, w * (0.5f + span), cy)
+    }
+    touchIndicator?.swipe(sx, sy, ex, ey)
+    val durationMs = (150L * fraction.coerceIn(0.45f, 1.0f)).toLong().coerceAtLeast(80L)
+    return gesture(path(sx, sy, ex, ey), durationMs)
+  }
+
+  fun typeText(text: String): Boolean {
+    markOwnAction()
+    lastOwnTypeElapsed = SystemClock.elapsedRealtime()
+    if (!isDeviceInteractiveAndUnlocked()) return false
+    val root = rootInActiveWindow
+    val pkg = root?.packageName?.toString()
+    if (NavigationGuard.isBlockedSecurityPackage(pkg)) return false
+    val target = root?.let { findFocusedEditable(it) ?: findEditable(it) }
+    if (target != null && DiveInputEditor.isSensitiveNode(target)) {
+      Log.w(TAG, "refusing to type into password/sensitive field")
+      return false
+    }
+    var ok = DiveInputEditor.commitText(this, target, text)
+    if (!ok && target != null && !DiveInputEditor.isSensitiveNode(target)) {
+      Log.w(TAG, "direct commit/setText failed on ${target.className}; trying paste fallback")
+      try {
+        val cm = getSystemService(android.content.ClipboardManager::class.java)
+        cm?.setPrimaryClip(android.content.ClipData.newPlainText("GemmaDive", text))
+        ok = target.performAction(AccessibilityNodeInfo.ACTION_PASTE)
+      } catch (e: Exception) {
+        Log.w(TAG, "paste fallback failed: ${e.message}")
+      }
+    }
+    if (ok) {
+      try { Thread.sleep(65) } catch (_: InterruptedException) {}
+    }
+    return ok
+  }
+
+  fun pressEnter(): Boolean {
+    markOwnAction()
+    if (!isDeviceInteractiveAndUnlocked()) return false
+    val root = rootInActiveWindow ?: return false
+    if (NavigationGuard.isBlockedSecurityPackage(root.packageName?.toString())) return false
+    val focused = findFocusedEditable(root) ?: findEditable(root)
+    val beforeSig = quickSignature(root)
+    val beforeFocus = focusedEditable()
+    val hadFocus = beforeFocus != null
+    val beforeValue = beforeFocus?.value?.trim().orEmpty()
+    if (DiveInputEditor.performImeEnter(this, focused)) {
+      if (awaitSubmitEffect(beforeSig, beforeValue, hadFocus, 260)) return true
+    }
+    if (focused != null && focused.performAction(
+        AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id
+      )
+    ) {
+      Log.d(TAG, "enter via ACTION_IME_ENTER")
+      if (awaitSubmitEffect(beforeSig, beforeValue, hadFocus, 260)) return true
+      Log.d(TAG, "ACTION_IME_ENTER had no submit effect; trying nearby/IME submit control")
+    }
+    val currentRoot = rootInActiveWindow ?: root
+    val fieldNode = findFocusedEditable(currentRoot) ?: findEditable(currentRoot)
+    if (fieldNode != null) {
+      val button = findNearbyActionButton(currentRoot, fieldNode)
+      if (button != null) {
+        val r = Rect()
+        button.getBoundsInScreen(r)
+        val label = (button.contentDescription ?: button.text ?: button.viewIdResourceName ?: "action")
+          .toString().substringAfterLast('/').trim()
+        markOwnAction()
+        var clicked = button.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+        var changed = if (clicked) awaitSubmitEffect(beforeSig, beforeValue, hadFocus, 220) else false
+        if (!changed && r.width() > 0 && r.height() > 0) {
+          clicked = tap(r.exactCenterX(), r.exactCenterY())
+          changed = if (clicked) awaitSubmitEffect(beforeSig, beforeValue, hadFocus, 240) else false
+        }
+        Log.d(TAG, "enter via nearby action \"$label\" (clicked=$clicked changed=$changed)")
+        if (changed || clicked) return true
+      }
+    }
+    try {
+      for (w in windows) {
+        if (w.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD) {
+          val key = w.root?.let { findImeAction(it) }
+          if (key != null) {
+            markOwnAction()
+            if (key.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+              val changed = awaitSubmitEffect(beforeSig, beforeValue, hadFocus, 220)
+              Log.d(TAG, "enter via IME key click (changed=$changed)")
+              if (changed) return true
+            }
+          }
+        }
+      }
+    } catch (_: Exception) {}
+    Log.d(TAG, "enter found no submit effect")
+    return false
+  }
+
+  private fun awaitSubmitEffect(
+    beforeSig: String,
+    beforeValue: String,
+    hadFocus: Boolean,
+    maxMs: Long,
+  ): Boolean {
+    val deadline = System.currentTimeMillis() + maxMs
+    while (true) {
+      val root = rootInActiveWindow
+      if (root != null) {
+        val nowFocus = focusedEditable()
+        if (hadFocus && nowFocus == null) return true
+        val nowVal = nowFocus?.value?.trim().orEmpty()
+        if (beforeValue.isNotEmpty() && nowVal.isEmpty()) return true
+        val sig = quickSignature(root)
+        if (sig.isNotEmpty() && sig != beforeSig && nowVal != beforeValue) return true
+        if (sig.isNotEmpty() && sig != beforeSig && beforeValue.isEmpty()) return true
+      } else if (hadFocus) {
+        return true
+      }
+      if (System.currentTimeMillis() >= deadline) return false
+      try { Thread.sleep(20) } catch (_: InterruptedException) { return false }
+    }
+  }
+
+  private val imeSubmitWords = setOf(
+    "search", "go", "send", "done", "submit", "next", "join", "ok"
+  )
+
+  private fun findImeAction(node: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+    val text = (node.text ?: node.contentDescription)?.toString()?.trim()?.lowercase() ?: ""
+    val words = text.split(Regex("[^a-z]+")).filter { it.isNotEmpty() }
+    if (node.isClickable && node.isVisibleToUser && words.any { it in imeSubmitWords }) {
+      return node
+    }
+    for (i in 0 until node.childCount) {
+      val found = node.getChild(i)?.let { findImeAction(it) }
+      if (found != null) return found
+    }
+    return null
+  }
+
+  private val nearbySubmitWords = setOf(
+    "send", "search", "go", "submit", "done", "ok", "post", "reply", "next", "join"
+  )
+  private val nonSubmitWords = setOf(
+    "voice", "mic", "microphone", "audio", "record", "attach", "camera", "emoji", "sticker", "gif"
+  )
+
+  private fun findNearbyActionButton(
+    root: AccessibilityNodeInfo,
+    field: AccessibilityNodeInfo,
+  ): AccessibilityNodeInfo? {
+    val fr = Rect()
+    field.getBoundsInScreen(fr)
+    var best: AccessibilityNodeInfo? = null
+    var bestScore = 0
+    val stack = ArrayDeque<AccessibilityNodeInfo>()
+    stack.add(root)
+    while (stack.isNotEmpty()) {
+      val n = stack.removeLast()
+      if (n.isVisibleToUser && n.isClickable && !n.isEditable && n.isEnabled) {
+        val r = Rect()
+        n.getBoundsInScreen(r)
+        if (r.width() in 1..1000 && r.height() in 1..500) {
+          val dx = maxOf(0, fr.left - r.right, r.left - fr.right)
+          val dy = maxOf(0, fr.top - r.bottom, r.top - fr.bottom)
+          if (dx <= 640 && dy <= 420) {
+            val viewId = (n.viewIdResourceName ?: "").substringAfterLast('/').lowercase()
+            val label = listOfNotNull(n.text, n.contentDescription, viewId)
+              .joinToString(" ").trim().lowercase()
+            val words = label.split(Regex("[^a-z]+")).filter { it.isNotEmpty() }
+            if (words.none { it in nonSubmitWords } && words.any { it in nearbySubmitWords }) {
+              val rightBonus = if (r.centerX() >= fr.right - 24) 120 else 0
+              val score = 1000 + rightBonus - dx - dy * 2 - (r.width() + r.height()) / 20
+              if (score > bestScore) {
+                bestScore = score
+                best = n
+              }
+            }
+          }
+        }
+      }
+      for (i in 0 until n.childCount) n.getChild(i)?.let { stack.add(it) }
+    }
+    return best
+  }
+
+  fun awaitFocusedEditable(maxMs: Long = 500): DiveElement? {
+    val deadline = System.currentTimeMillis() + maxMs
+    while (true) {
+      focusedEditable()?.let { return it }
+      if (System.currentTimeMillis() >= deadline) return null
+      try { Thread.sleep(25) } catch (_: InterruptedException) { return null }
+    }
+  }
+
+  fun awaitEditableClosed(maxMs: Long = 600) {
+    val deadline = System.currentTimeMillis() + maxMs
+    while (System.currentTimeMillis() < deadline) {
+      if (focusedEditable() == null) return
+      try { Thread.sleep(25) } catch (_: InterruptedException) { return }
+    }
+  }
+
+  fun goHome(): Boolean {
+    markOwnAction()
+    CompanionStatus.reportAction("Home", "1ms")
+    return performGlobalAction(GLOBAL_ACTION_HOME)
+  }
+
+  fun goBack(): Boolean {
+    markOwnAction()
+    CompanionStatus.reportAction("Back", "1ms")
+    return performGlobalAction(GLOBAL_ACTION_BACK)
+  }
+
+  fun openRecents(): Boolean {
+    markOwnAction()
+    CompanionStatus.reportAction("Recents", "1ms")
+    return performGlobalAction(GLOBAL_ACTION_RECENTS)
+  }
+
+  /**
+   * Rapid multi-fling scroll to the bottom or top of a browser page or list.
+   * Stops immediately on `shouldStop()`, user touch takeover, or when both the Accessibility
+   * tree signature and FrameRing 96x60 visual diff converge (< 1.1% change).
+   */
+  suspend fun scrollToEdge(
+    toBottom: Boolean,
+    maxSwipes: Int = 8,
+    sinceElapsed: Long = SystemClock.elapsedRealtime(),
+    shouldStop: () -> Boolean = { false },
+  ): Boolean {
+    markOwnAction()
+    val w = screenWidth
+    val h = screenHeight
+    val swipeDir = if (toBottom) "up" else "down"
+    val label = if (toBottom) "Scroll to bottom" else "Scroll to top"
+    CompanionStatus.reportAction(label, "1ms")
+
+    var anyOk = false
+    var unchangedStreak = 0
+    var prevSig = uiSignature()
+
+    for (step in 1..maxSwipes) {
+      if (shouldStop() || didUserInterveneSince(sinceElapsed)) break
+      val cx = w / 2f
+      val (sy, ey) = if (toBottom) {
+        (h * 0.80f) to (h * 0.18f)
+      } else {
+        (h * 0.22f) to (h * 0.82f)
+      }
+      touchIndicator?.swipe(cx, sy, cx, ey, durationMs = 115L)
+      val ok = gesture(path(cx, sy, cx, ey), 115L)
+      if (!ok) break
+      anyOk = true
+      kotlinx.coroutines.delay(135L)
+
+      if (shouldStop() || didUserInterveneSince(sinceElapsed)) break
+      val nowSig = uiSignature()
+      if (nowSig == prevSig) {
+        // In WebViews/browsers, A11y tree may stay static while pixels scroll; check visual diff!
+        touchIndicator?.setHiddenForCapture(true)
+        statusPill?.setHiddenForCapture(true)
+        val settledVisually = try {
+          val shot = takeShot()
+          if (shot != null) {
+            FrameRing.pushAndClone(shot, nowSig).recycle()
+            step >= 2 && FrameRing.lastVisualDiffPct < 1.1f
+          } else {
+            unchangedStreak >= 1
+          }
+        } finally {
+          touchIndicator?.setHiddenForCapture(false)
+          statusPill?.setHiddenForCapture(false)
+        }
+        if (settledVisually) break
+        unchangedStreak++
+        if (unchangedStreak >= 2) break
+      } else {
+        unchangedStreak = 0
+        prevSig = nowSig
+      }
+    }
+    return anyOk
+  }
+
+  fun focusedEditable(): DiveElement? {
+    val root = rootInActiveWindow ?: return null
+    val pkg = root.packageName?.toString()
+    if (pkg == packageName || NavigationGuard.isBlockedSecurityPackage(pkg)) return null
+    val target = findFocusedEditable(root) ?: return null
+    if (DiveInputEditor.isSensitiveNode(target)) return null
+    val r = Rect()
+    target.getBoundsInScreen(r)
+    val cls = (target.className?.toString() ?: "").substringAfterLast('.')
+    val hint = cleanText(target.hintText?.toString(), 48)
+    val desc = cleanText(target.contentDescription?.toString(), 48)
+    val text = cleanText(target.text?.toString(), 60)
+    val label = firstNonBlank(hint, desc, text, "Text field")
+    val value = text.takeIf { it.isNotEmpty() && it != hint && it != desc }.orEmpty()
+    val left = max(0, r.left)
+    val top = max(0, r.top)
+    val right = min(screenWidth, r.right)
+    val bottom = min(screenHeight, r.bottom)
+    return DiveElement(
+      index = -1,
+      kind = cls.ifEmpty { "EditText" },
+      label = label,
+      cx = (left + right) / 2,
+      cy = (top + bottom) / 2,
+      editable = true,
+      clickable = true,
+      enabled = target.isEnabled,
+      value = value,
+      left = left,
+      top = top,
+      right = right,
+      bottom = bottom,
+      identifier = (target.viewIdResourceName ?: "").substringAfterLast('/').take(32),
+    )
+  }
+
+  fun uiSignature(): String {
+    val root = rootInActiveWindow ?: return "none"
+    val pkg = root.packageName?.toString().orEmpty()
+    if (pkg == packageName) return "self:${root.windowId}"
+    val state = quickState(root)
+    val focus = focusedEditable()
+    val winCount = try {
+      windows.count { it.type != AccessibilityWindowInfo.TYPE_INPUT_METHOD }
+    } catch (_: Exception) { 0 }
+    return "$pkg|${root.windowId}|${state.sig}|${state.nodes}|${focus?.label}|${focus?.value}|$winCount"
+  }
+
+  suspend fun awaitSettled(beforeSig: String, minWaitMs: Long = 20, maxWaitMs: Long = 420) {
+    val started = System.currentTimeMillis()
+    val deadline = started + maxWaitMs
+    var seenSeq = settleSignal.seq()
+    var prev = uiSignature()
+    var changed = prev != beforeSig
+    if (!changed) {
+      val waitMs = (deadline - System.currentTimeMillis()).coerceAtLeast(0L)
+      val firstHit = settleSignal.awaitChangeAfter(
+        afterSeq = seenSeq,
+        timeoutMs = waitMs.coerceAtMost(minWaitMs.coerceAtLeast(45L)),
+      )
+      if (firstHit != null) {
+        seenSeq = firstHit
+        prev = uiSignature()
+        changed = prev != beforeSig
+      }
+    }
+    var stable = if (changed) 0 else 1
+    while (System.currentTimeMillis() < deadline) {
+      val remaining = (deadline - System.currentTimeMillis()).coerceAtLeast(0L)
+      if (remaining == 0L) break
+      val nextHit = settleSignal.awaitChangeAfter(seenSeq, remaining.coerceAtMost(32L))
+      val cur = uiSignature()
+      if (cur != beforeSig) changed = true
+      if (nextHit != null) {
+        seenSeq = nextHit
+        if (cur == prev) stable++ else stable = 0
+        prev = cur
+        if (changed && stable >= 1) break
+      } else {
+        if (cur == prev) break
+        prev = cur
+        stable = 0
+      }
+    }
+    PerfAnalytics.addSettle((System.currentTimeMillis() - started).toDouble())
+  }
+
+  private val linkHandlerCache = mutableMapOf<String, Boolean>()
+
+  fun foregroundPackage(): String? = rootInActiveWindow?.packageName?.toString()
+
+  fun handlesWebLinks(pkg: String): Boolean {
+    linkHandlerCache[pkg]?.let { return it }
+    val result = try {
+      val view = Intent(Intent.ACTION_VIEW, android.net.Uri.parse("https://example.com")).apply {
+        addCategory(Intent.CATEGORY_BROWSABLE)
+        addCategory(Intent.CATEGORY_DEFAULT)
+        setPackage(pkg)
+      }
+      packageManager.queryIntentActivities(view, PackageManager.MATCH_ALL).any {
+        it.activityInfo?.packageName == pkg
+      }
+    } catch (_: Exception) { false }
+    linkHandlerCache[pkg] = result
+    Log.d(TAG, "link handler $pkg -> $result")
+    return result
+  }
+
+  fun foregroundHandlesWebLinks(): Boolean = foregroundPackage()?.let(::handlesWebLinks) == true
+
+  fun findElementByLabel(query: String): DiveElement? {
+    val q = normalizeMatch(query)
+    if (q.isEmpty()) return null
+    var best: DiveElement? = null
+    var bestScore = 0
+    for (el in collectElements(limit = 180, includeText = true)) {
+      val label = normalizeMatch(el.label)
+      if (label.isEmpty()) continue
+      val score = when {
+        label == q -> 120
+        label.startsWith(q) || q.startsWith(label) -> 92
+        label.contains(q) -> 68
+        else -> {
+          val words = q.split(' ').filter { it.length > 2 }
+          if (words.isNotEmpty() && words.any { label.contains(it) }) 40 else 0
+        }
+      }
+      if (score <= 0) continue
+      val total = score + (if (el.actionable) 18 else 0) + (if (el.enabled) 2 else -10)
+      if (total > bestScore) {
+        bestScore = total
+        best = el
+      }
+    }
+    return best?.copy(index = -1)
+  }
+
+  fun tapElementByLabel(query: String): Boolean {
+    val el = findElementByLabel(query) ?: return false
+    return clickElement(el)
+  }
+
+  fun elementNear(els: List<DiveElement>, x: Double, y: Double, tol: Int = 80): DiveElement? {
+    val sw = lastShotW.takeIf { it > 0 } ?: screenWidth
+    val sh = lastShotH.takeIf { it > 0 } ?: screenHeight
+    val px = x * sw / 1000.0
+    val py = y * sh / 1000.0
+    val actionable = els.filter { it.actionable }
+    val inside = actionable
+      .filter { px >= it.left && px <= it.right && py >= it.top && py <= it.bottom }
+      .minByOrNull { it.area }
+    if (inside != null) return inside
+    val radius = tol * max(sw, sh) / 1000.0
+    return actionable.minByOrNull {
+      val dx = it.cx - px
+      val dy = it.cy - py
+      dx * dx + dy * dy
+    }?.takeIf {
+      val dx = it.cx - px
+      val dy = it.cy - py
+      dx * dx + dy * dy <= radius * radius
+    }
+  }
+
+  @Volatile var lastShotW = 0
+    private set
+  @Volatile var lastShotH = 0
+    private set
+
+  private data class LauncherApp(val pkg: String, val label: String, val intent: Intent)
+  @Volatile private var appIndex: List<LauncherApp>? = null
+
+  private fun buildAppIndex(): List<LauncherApp> {
+    val launcher = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+    val seen = mutableSetOf<String>()
+    val out = mutableListOf<LauncherApp>()
+    for (ri in packageManager.queryIntentActivities(launcher, 0)) {
+      val pkg = ri.activityInfo?.packageName ?: continue
+      if (!seen.add(pkg)) continue
+      val label = ri.loadLabel(packageManager).toString().trim()
+      if (label.isEmpty()) continue
+      val launch = packageManager.getLaunchIntentForPackage(pkg)
+        ?: Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER).setPackage(pkg)
+      out.add(LauncherApp(pkg, label, launch))
+    }
+    return out
+  }
+
+  private fun startAndSettle(intent: Intent) {
+    markOwnAction()
+    val expectedPkg = resolveExpectedPackage(intent)
+    val beforeRoot = rootInActiveWindow
+    val beforePkg = beforeRoot?.packageName?.toString()
+    val beforeWin = beforeRoot?.windowId ?: -1
+    val beforeSig = quickSignature(beforeRoot)
+    val startedAt = System.currentTimeMillis()
+    startActivity(intent)
+    val deadline = startedAt + 1200
+    var targetSeen = false
+    var seenAt = 0L
+    var lastSig = ""
+    var stable = 0
+    while (System.currentTimeMillis() < deadline) {
+      val r = rootInActiveWindow
+      if (r != null) {
+        val pkg = r.packageName?.toString()
+        val state = quickState(r)
+        val samePlace = pkg == beforePkg && (beforeWin == -1 || r.windowId == beforeWin)
+        val changed = !samePlace || (state.sig.isNotEmpty() && state.sig != beforeSig)
+        val sameLauncher = intent.action == Intent.ACTION_MAIN && pkg == beforePkg
+        val targetHere = when {
+          expectedPkg != null -> pkg == expectedPkg && (changed || sameLauncher)
+          else -> changed
+        }
+        if (targetHere) {
+          if (!targetSeen) {
+            targetSeen = true
+            seenAt = System.currentTimeMillis()
+          }
+          val now = System.currentTimeMillis()
+          if (state.sig.isNotEmpty()) {
+            if (state.sig == lastSig) stable++ else { lastSig = state.sig; stable = 0 }
+            val enough = if (state.texts >= 2) stable >= 2 else stable >= 4
+            if (enough && now - seenAt >= 40) {
+              markOwnAction()
+              PerfAnalytics.addSettle((now - startedAt).toDouble())
+              Log.d(TAG, "settled in ${now - startedAt}ms pkg=${pkg ?: "?"} texts=${state.texts} nodes=${state.nodes}")
+              return
+            }
+          } else {
+            stable = 0
+            if (now - seenAt >= 180) {
+              markOwnAction()
+              PerfAnalytics.addSettle((now - startedAt).toDouble())
+              Log.d(TAG, "settled (empty tree) in ${now - startedAt}ms pkg=${pkg ?: "?"} nodes=${state.nodes}")
+              return
+            }
+          }
+        }
+      }
+      try { Thread.sleep(20) } catch (_: InterruptedException) { return }
+    }
+    markOwnAction()
+    val elapsed = System.currentTimeMillis() - startedAt
+    PerfAnalytics.addSettle(elapsed.toDouble())
+    Log.w(TAG, "settle timeout in ${elapsed}ms expected=${expectedPkg ?: "?"} root=${rootInActiveWindow?.packageName}")
+  }
+
+  private fun resolveExpectedPackage(intent: Intent): String? {
+    intent.component?.packageName?.let { return it }
+    intent.`package`?.let { return it }
+    val resolved = try {
+      packageManager.resolveActivity(intent, PackageManager.MATCH_DEFAULT_ONLY)
+        ?: packageManager.resolveActivity(intent, 0)
+    } catch (_: Exception) { null }
+    val pkg = resolved?.activityInfo?.packageName ?: return null
+    if (pkg.contains("resolver", ignoreCase = true) || pkg.contains("chooser", ignoreCase = true)) return null
+    return pkg
+  }
+
+  private data class QuickState(val sig: String, val texts: Int, val nodes: Int)
+
+  private fun quickState(root: AccessibilityNodeInfo?): QuickState {
+    if (root == null) return QuickState("", 0, 0)
+    val sb = StringBuilder()
+    var texts = 0
+    var nodes = 0
+    fun walk(n: AccessibilityNodeInfo) {
+      nodes++
+      if (texts < 12) {
+        val t = (n.text ?: n.contentDescription)?.toString()?.trim()
+        if (!t.isNullOrEmpty()) { sb.append(t).append('|'); texts++ }
+      }
+      for (i in 0 until n.childCount) {
+        if (nodes >= 160) break
+        n.getChild(i)?.let { walk(it) }
+      }
+    }
+    walk(root)
+    return QuickState(sb.toString(), texts, nodes)
+  }
+
+  private fun quickSignature(root: AccessibilityNodeInfo?): String = quickState(root).sig
+
+  private fun looksLikeUrl(q: String): Boolean {
+    if (q.any { it.isWhitespace() }) return false
+    if (q.startsWith("http://", true) || q.startsWith("https://", true) || q.startsWith("www.", true)) return true
+    return Regex(
+      "^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+(?::\\d+)?(?:/\\S*)?$",
+      RegexOption.IGNORE_CASE
+    ).matches(q)
+  }
+
+  fun openUrl(raw: String, preferredPackage: String? = null): Boolean {
+    markOwnAction()
+    val q = raw.trim().removeSurrounding("\"").trim()
+    if (q.isEmpty()) return false
+    val url = if (q.startsWith("http://", true) || q.startsWith("https://", true)) q else "https://$q"
+    val base = Intent(Intent.ACTION_VIEW, android.net.Uri.parse(url)).apply {
+      addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+      addCategory(Intent.CATEGORY_BROWSABLE)
+      addCategory(Intent.CATEGORY_DEFAULT)
+    }
+    val candidates = mutableListOf<Intent>()
+    fun addPackage(pkg: String?) {
+      if (pkg == null || pkg.contains("resolver", true) || pkg.contains("chooser", true)) return
+      if (candidates.none { it.`package` == pkg }) candidates.add(Intent(base).setPackage(pkg))
+    }
+    addPackage(preferredPackage?.takeIf { handlesWebLinks(it) })
+    val defaultPkg = try {
+      packageManager.resolveActivity(Intent(base), PackageManager.MATCH_DEFAULT_ONLY)
+        ?.activityInfo?.packageName
+    } catch (_: Exception) { null }
+    addPackage(defaultPkg)
+    val resolved = try {
+      packageManager.queryIntentActivities(Intent(base), PackageManager.MATCH_DEFAULT_ONLY)
+        .mapNotNull { it.activityInfo }
+        .firstOrNull {
+          !it.packageName.contains("resolver", true) && !it.packageName.contains("chooser", true)
+        }
+    } catch (_: Exception) { null }
+    if (resolved != null) {
+      candidates.add(Intent(base).setComponent(
+        android.content.ComponentName(resolved.packageName, resolved.name)
+      ))
+    }
+    candidates.add(Intent(base))
+    for (candidate in candidates) {
+      try {
+        startAndSettle(candidate)
+        val opened = candidate.component?.packageName ?: candidate.`package` ?: defaultPkg
+        if (opened != null) noteOpened(opened)
+        Log.d(TAG, "openUrl $url pkg=${opened ?: "resolver"} explicit=${candidate.component != null}")
+        return true
+      } catch (e: Exception) {
+        val who = candidate.component?.packageName ?: candidate.`package` ?: "implicit"
+        Log.w(TAG, "openUrl attempt failed ($who): ${e.message}")
+      }
+    }
+    Log.w(TAG, "openUrl failed for $url")
+    return false
+  }
+
+  fun openApp(query: String): Boolean {
+    markOwnAction()
+    val pm = packageManager
+    val q = query.trim().removeSurrounding("\"").trim()
+    if (q.isEmpty()) return false
+    try {
+      pm.getLaunchIntentForPackage(q)?.let {
+        if (foregroundPackage() == q) {
+          noteOpened(q)
+          return true
+        }
+        it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        startAndSettle(it)
+        noteOpened(q)
+        return true
+      }
+    } catch (_: Exception) {}
+    if (looksLikeUrl(q) && openUrl(q)) return true
+    for ((keys, action) in SETTINGS_PAGES) {
+      if (keys.any { q.contains(it, ignoreCase = true) }) {
+        try {
+          startAndSettle(Intent(action).apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) })
+          return true
+        } catch (_: Exception) {}
+      }
+    }
+    try {
+      val apps = appIndex ?: buildAppIndex().also { appIndex = it }
+      var bestPkg: String? = null
+      var bestScore = 0
+      val n = q.lowercase()
+      for (app in apps) {
+        val l = app.label.lowercase()
+        val score = when {
+          l == n -> 100
+          l.startsWith(n) || n.startsWith(l) -> 60
+          l.contains(n) -> 40
+          n.split(" ").any { it.length > 2 && l.contains(it) } -> 20
+          app.pkg.contains(n.replace(" ", "")) -> 10
+          else -> 0
+        }
+        val recency = recentPkgs.indexOf(app.pkg).let { if (it < 0) 0 else (recentPkgs.size - it) * 5 }
+        if (score + recency > bestScore) { bestScore = score + recency; bestPkg = app.pkg }
+      }
+      val chosen = apps.firstOrNull { it.pkg == bestPkg }
+      if (chosen != null) {
+        try {
+          if (foregroundPackage() == chosen.pkg) {
+            noteOpened(chosen.pkg)
+            return true
+          }
+          val intent = Intent(chosen.intent)
+          intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+          startAndSettle(intent)
+          noteOpened(chosen.pkg)
+          return true
+        } catch (_: Exception) {}
+      }
+    } catch (_: Exception) {}
+    return false
+  }
+
+  companion object {
+    const val SOM_MAX_SHORT_EDGE = 720
+
+    @Volatile var instance: ControlService? = null
+      private set
+
+    /**
+     * Pure downscale geometry for Lane C Set-of-Mark frames (e.g. 1440x3120 -> 720x1560).
+     * Never upscales frames whose short edge is already <= `maxShortEdge`.
+     */
+    fun computeSomDimensions(
+      srcW: Int,
+      srcH: Int,
+      maxShortEdge: Int = SOM_MAX_SHORT_EDGE,
+    ): Pair<Int, Int> {
+      val w = srcW.coerceAtLeast(1)
+      val h = srcH.coerceAtLeast(1)
+      val shortEdge = min(w, h)
+      if (shortEdge <= maxShortEdge) return w to h
+      val scale = maxShortEdge.toFloat() / shortEdge.toFloat()
+      val dstW = (w * scale + 0.5f).toInt().coerceAtLeast(1)
+      val dstH = (h * scale + 0.5f).toInt().coerceAtLeast(1)
+      return dstW to dstH
+    }
+
+    fun isEnabled(context: Context): Boolean {
+      val manager = context.getSystemService(Context.ACCESSIBILITY_SERVICE) as? AccessibilityManager
+        ?: return false
+      val expected = ComponentName(context, ControlService::class.java)
+      return manager.getEnabledAccessibilityServiceList(AccessibilityServiceInfo.FEEDBACK_ALL_MASK)
+        .any { info ->
+          val service = info.resolveInfo?.serviceInfo ?: return@any false
+          service.packageName == expected.packageName && service.name == expected.className
+        }
+    }
+
+    private val SETTINGS_PAGES = listOf(
+      listOf("developer") to android.provider.Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS,
+      listOf("wifi", "wi-fi", "wlan") to android.provider.Settings.ACTION_WIFI_SETTINGS,
+      listOf("bluetooth") to android.provider.Settings.ACTION_BLUETOOTH_SETTINGS,
+      listOf("airplane", "flight mode") to android.provider.Settings.ACTION_AIRPLANE_MODE_SETTINGS,
+      listOf("location", "gps") to android.provider.Settings.ACTION_LOCATION_SOURCE_SETTINGS,
+      listOf("language", "locale") to android.provider.Settings.ACTION_LOCALE_SETTINGS,
+      listOf("date", "time zone") to android.provider.Settings.ACTION_DATE_SETTINGS,
+      listOf("display", "brightness", "screen timeout") to android.provider.Settings.ACTION_DISPLAY_SETTINGS,
+      listOf("sound", "volume") to android.provider.Settings.ACTION_SOUND_SETTINGS,
+      listOf("battery") to android.provider.Settings.ACTION_BATTERY_SAVER_SETTINGS,
+      listOf("data usage", "mobile data", "network") to android.provider.Settings.ACTION_WIRELESS_SETTINGS,
+      listOf("setting") to android.provider.Settings.ACTION_SETTINGS,
+    )
+  }
+
+  private fun findEditable(node: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+    if (node.isEditable && node.isVisibleToUser) return node
+    for (i in 0 until node.childCount) {
+      val c = node.getChild(i) ?: continue
+      val found = findEditable(c)
+      if (found != null) return found
+    }
+    return null
+  }
+
+  private fun findFocusedEditable(node: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+    if (node.isFocused) {
+      if (node.isEditable && node.isVisibleToUser) return node
+      findEditable(node)?.let { return it }
+    }
+    for (i in 0 until node.childCount) {
+      val found = node.getChild(i)?.let { findFocusedEditable(it) }
+      if (found != null) return found
+    }
+    return null
+  }
+
+  private fun path(x1: Float, y1: Float, x2: Float, y2: Float): android.graphics.Path =
+    android.graphics.Path().apply { moveTo(x1, y1); lineTo(x2, y2) }
+
+  private fun gesture(path: android.graphics.Path, ms: Long): Boolean {
+    val now = SystemClock.elapsedRealtime()
+    lastOwnActionElapsed = now
+    lastGestureDispatchElapsed = now
+    val latch = CountDownLatch(1)
+    var ok = false
+    dispatchGesture(
+      GestureDescription.Builder()
+        .addStroke(GestureDescription.StrokeDescription(path, 0, ms))
+        .build(),
+      object : GestureResultCallback() {
+        override fun onCompleted(gestureDescription: GestureDescription?) {
+          markOwnAction()
+          ok = true
+          latch.countDown()
+        }
+        override fun onCancelled(gestureDescription: GestureDescription?) {
+          latch.countDown()
+        }
+      },
+      null,
+    )
+    latch.await(5, TimeUnit.SECONDS)
+    return ok
+  }
+}

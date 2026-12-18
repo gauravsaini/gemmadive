@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+  <string name="app_name">GemmaDive</string>
+  <string name="widget_name">GemmaDive Voice</string>
+  <string name="widget_description">Wake GemmaDive on-device voice operator with one tap</string>
+</resources>

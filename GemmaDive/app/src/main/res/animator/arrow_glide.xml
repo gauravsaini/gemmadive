@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="utf-8"?>
+<set xmlns:android="http://schemas.android.com/apk/res/android">
+  <objectAnimator
+    android:duration="1000"
+    android:interpolator="@android:interpolator/accelerate_decelerate">
+    <propertyValuesHolder
+      android:propertyName="translateX"
+      android:valueType="floatType">
+      <keyframe android:fraction="0.0" android:value="1.8" />
+      <keyframe android:fraction="0.5" android:value="-2.2" />
+      <keyframe android:fraction="1.0" android:value="1.8" />
+    </propertyValuesHolder>
+    <propertyValuesHolder
+      android:propertyName="translateY"
+      android:valueType="floatType">
+      <keyframe android:fraction="0.0" android:value="1.8" />
+      <keyframe android:fraction="0.5" android:value="-2.2" />
+      <keyframe android:fraction="1.0" android:value="1.8" />
+    </propertyValuesHolder>
+    <propertyValuesHolder
+      android:propertyName="scaleX"
+      android:valueType="floatType">
+      <keyframe android:fraction="0.0" android:value="0.97" />
+      <keyframe android:fraction="0.5" android:value="1.03" />
+      <keyframe android:fraction="1.0" android:value="0.97" />
+    </propertyValuesHolder>
+    <propertyValuesHolder
+      android:propertyName="scaleY"
+      android:valueType="floatType">
+      <keyframe android:fraction="0.0" android:value="0.97" />
+      <keyframe android:fraction="0.5" android:value="1.03" />
+      <keyframe android:fraction="1.0" android:value="0.97" />
+    </propertyValuesHolder>
+  </objectAnimator>
+</set>

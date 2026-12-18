@@ -1,0 +1,525 @@
+package com.gemmadive.app
+
+import android.content.Context
+import android.os.SystemClock
+import android.util.Log
+import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
+
+private const val TAG = "CommandChain"
+
+sealed interface SpokenRoute {
+  data class Ignored(val reason: String) : SpokenRoute
+  data class WokeOnly(val phrase: String) : SpokenRoute
+  data object SessionClosed : SpokenRoute
+  data class Accepted(val command: String, val viaWakeWord: Boolean) : SpokenRoute
+}
+
+/**
+ * Pure, unit-testable chain queue state machine:
+ * - Tracks FIFO queued commands + active running loop state.
+ * - Flushes downstream queued commands whenever an upstream step misses (`onStepFinished(completed=false)`).
+ * - Atomically clears active + queued commands and bumps `stopEpoch` on `stopAll()`.
+ */
+class ChainQueueState<T> {
+  private val items = ArrayDeque<T>()
+  var stopEpoch: Long = 0L
+    private set
+
+  @Synchronized fun enqueue(item: T): Int {
+    items.addLast(item)
+    return items.size
+  }
+
+  @Synchronized fun poll(): T? = if (items.isEmpty()) null else items.removeFirst()
+
+  @Synchronized fun size(): Int = items.size
+
+  @Synchronized fun removeIf(predicate: (T) -> Boolean) {
+    items.removeAll(predicate)
+  }
+
+  /** Called when a step finishes; if the step missed/failed, drops stale downstream commands. */
+  @Synchronized fun flushOnMissedStep(completed: Boolean, dismissed: Boolean): Int {
+    if (completed || dismissed) return 0
+    val dropped = items.size
+    items.clear()
+    return dropped
+  }
+
+  /** Hard Stop: clears queue and increments epoch so pre-stop partials cannot re-enqueue. */
+  @Synchronized fun clearForStop(): Pair<Int, Long> {
+    val cleared = items.size
+    items.clear()
+    stopEpoch += 1L
+    return cleared to stopEpoch
+  }
+
+  /** Tier 0 preemption: drops stale queued commands, bumps epoch, and enqueues the urgent command first. */
+  @Synchronized fun preemptWith(item: T): Pair<Int, Long> {
+    val cleared = items.size
+    items.clear()
+    stopEpoch += 1L
+    items.addLast(item)
+    return cleared to stopEpoch
+  }
+}
+
+/**
+ * Process-scoped persistent audio command chainer + Freefall early-utterance coordinator:
+ * 1. Say wake word once -> opens a rolling 30s wake-free Chain Session.
+ * 2. Early voice pass: mid-speech pause can dispatch early; continuation strips prefix cleanly.
+ * 3. Keep talking while commands execute -> follow-up commands queue in FIFO order.
+ * 4. Missed step automatically halts and clears downstream queued commands instead of misfiring.
+ * 5. Hard Stop immediately aborts native LiteRT-LM generation, clears the queue, resets TaskMemory,
+ *    and flushes pending recognizer partials.
+ */
+object CommandChainRunner {
+  private const val CHAIN_WINDOW_MS = 30_000L
+  private const val JUST_WOKE_MS = 8_000L
+  private const val DEDUP_MS = 1_600L
+  private const val MAX_LOG_HISTORY = 140
+
+  private data class QueuedCommand(
+    val instruction: String,
+    val enqueuedAtElapsed: Long,
+  )
+
+  private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+  private val lock = Any()
+  private val queueState = ChainQueueState<QueuedCommand>()
+  private val recentLogs = ArrayDeque<String>()
+  private val epochCounter = AtomicLong(0L)
+
+  @Volatile private var workerJob: Job? = null
+  @Volatile private var currentLoop: AgentLoop? = null
+  @Volatile private var currentCommandNorm: String = ""
+  @Volatile private var activeTaskId: Long = 0L
+  @Volatile private var chainUntilElapsed: Long = 0L
+  @Volatile private var justWokeUntilElapsed: Long = 0L
+  @Volatile private var lastAcceptedCmd: String = ""
+  @Volatile private var lastAcceptedAt: Long = 0L
+
+  @Volatile var uiLogger: ((String) -> Unit)? = null
+  @Volatile var serviceLogger: ((String) -> Unit)? = null
+  @Volatile var onStopFlushed: (() -> Unit)? = null
+
+  val currentStopEpoch: Long get() = epochCounter.get()
+
+  private val sleepPhrases = setOf(
+    "stop listening",
+    "go to sleep",
+    "sleep mode",
+    "end session",
+    "pause listening",
+    "thats all",
+    "that is all",
+    "sunna band karo",
+  )
+
+  private val repeatPhrases = setOf(
+    "again",
+    "do it again",
+    "repeat",
+    "one more time",
+    "a little more",
+    "little more",
+    "bit more",
+    "a bit more",
+    "phir se",
+    "ek baar aur",
+    "thoda aur",
+    "aur neeche",
+  )
+
+  private val chainCommandWord = Regex(
+    "\\b(?:open|launch|start|go|visit|browse|navigate|tap|click|press|select|choose|" +
+      "type|write|enter|input|send|message|text|reply|post|tweet|submit|search|find|look|" +
+      "turn|enable|disable|toggle|switch|scroll|swipe|up|down|left|right|bottom|top|" +
+      "back|home|recents|recent|switcher|overview|close|check|show|read|play|pause|call|" +
+      "set|delete|remove|clear|next|done|stop|cancel|wait|again|repeat|more|" +
+      "karo|kr|kholo|khol|bhejo|bhej|likho|dabao|chalo|band|wapas|peeche|neeche|upar)\\b",
+    RegexOption.IGNORE_CASE,
+  )
+
+  fun isChainWindowOpen(): Boolean {
+    val now = SystemClock.elapsedRealtime()
+    return VoiceBus.busy || queuedCount() > 0 || now <= chainUntilElapsed
+  }
+
+  fun queuedCount(): Int = queueState.size()
+
+  fun openChainWindow(justWoke: Boolean = false) {
+    val now = SystemClock.elapsedRealtime()
+    chainUntilElapsed = now + CHAIN_WINDOW_MS
+    if (justWoke) justWokeUntilElapsed = now + JUST_WOKE_MS
+    VoiceBus.notifyChanged()
+  }
+
+  fun closeChainWindow() {
+    chainUntilElapsed = 0L
+    justWokeUntilElapsed = 0L
+    VoiceBus.notifyChanged()
+  }
+
+  fun drainBufferedLogs(): List<String> = synchronized(lock) { recentLogs.toList() }
+
+  private fun emitLog(line: String) {
+    Log.i(TAG, line)
+    synchronized(lock) {
+      recentLogs.addLast(line)
+      while (recentLogs.size > MAX_LOG_HISTORY) recentLogs.removeFirst()
+    }
+    uiLogger?.invoke(line)
+    serviceLogger?.invoke(line)
+  }
+
+  /** Fast Decider "for me?": classify ambient recognizer candidates under wake-word + chain rules. */
+  fun routeSpokenCandidates(context: Context, candidates: List<String>): SpokenRoute {
+    val cleanCandidates = candidates.map { it.trim() }.filter { it.isNotEmpty() }
+    if (cleanCandidates.isEmpty()) return SpokenRoute.Ignored("empty")
+
+    val wakeMatched = cleanCandidates.mapNotNull { heard ->
+      WakeWord.match(context, heard)?.let { heard to it }
+    }.maxByOrNull { it.second.score }
+
+    if (wakeMatched != null) {
+      val (heard, hit) = wakeMatched
+      val cmd = hit.command.trim()
+      if (cmd.isEmpty()) {
+        openChainWindow(justWoke = true)
+        return SpokenRoute.WokeOnly(WakeWord.phrase(context))
+      }
+      openChainWindow(justWoke = false)
+      val norm = normalizePhrase(cmd)
+      if (norm in sleepPhrases) {
+        closeChainWindow()
+        stopAll("chain session ended")
+        return SpokenRoute.SessionClosed
+      }
+      Log.i(
+        TAG,
+        "wake command: \"$cmd\" (score=${(hit.score * 100).toInt()}%, heard=\"$heard\")",
+      )
+      return SpokenRoute.Accepted(cmd, viaWakeWord = true)
+    }
+
+    if (!isChainWindowOpen()) {
+      return SpokenRoute.Ignored("no wake word (chain idle)")
+    }
+
+    val primary = cleanCandidates.first()
+    val normPrimary = normalizePhrase(primary)
+    if (normPrimary in sleepPhrases) {
+      closeChainWindow()
+      stopAll("chain session paused")
+      return SpokenRoute.SessionClosed
+    }
+
+    val now = SystemClock.elapsedRealtime()
+    val justWoke = now <= justWokeUntilElapsed
+    val chosen = cleanCandidates.firstOrNull { cand ->
+      isLikelyChainedCommand(cand, justWoke)
+    } ?: return SpokenRoute.Ignored("ambient non-command during chain window")
+
+    openChainWindow(justWoke = false)
+    Log.i(TAG, "chained follow-up command: \"$chosen\" (justWoke=$justWoke)")
+    return SpokenRoute.Accepted(chosen, viaWakeWord = false)
+  }
+
+  /** True when a partial utterance is safe for Freefall-style early pause dispatch. */
+  fun canEarlyDispatch(rawCommand: String): Boolean {
+    val norm = normalizePhrase(rawCommand)
+    if (norm.isEmpty()) return false
+    if (norm in repeatPhrases) return true
+    if (AgentLoop.localCommand(rawCommand) != AgentLoop.Companion.LocalCmd.None) return true
+    val words = norm.split(' ').filter { it.isNotEmpty() }
+    val tail = words.lastOrNull().orEmpty()
+    val incompleteTails = setOf(
+      "and", "then", "aur", "phir", "to", "on", "for", "the", "a", "an", "of", "in",
+      "at", "with", "into", "from", "by", "as",
+      "open", "tap", "click", "type", "send", "scroll", "swipe",
+      "navigate", "search", "select", "choose", "press", "find", "look",
+      "visit", "browse", "launch", "start", "go", "write", "enter", "input",
+      "message", "text", "reply", "post", "turn", "enable", "disable", "toggle", "switch",
+      "kholo", "khol", "bhejo", "bhej", "likho", "dabao",
+    )
+    if (tail in incompleteTails) {
+      return false
+    }
+    return words.size >= 2 && chainCommandWord.containsMatchIn(rawCommand)
+  }
+
+  internal fun isLikelyChainedCommand(raw: String, justWoke: Boolean): Boolean {
+    val t = raw.trim()
+    if (t.length < 2) return false
+    val norm = normalizePhrase(t)
+    if (norm in repeatPhrases) return true
+    if (AgentLoop.localCommand(t) != AgentLoop.Companion.LocalCmd.None) return true
+    if (TaskMemory.isCorrection(t)) return true
+    if (justWoke && t.any { it.isLetterOrDigit() }) return true
+    return chainCommandWord.containsMatchIn(t)
+  }
+
+  fun normalizePhrase(raw: String): String =
+    raw.lowercase().replace("'", "").replace(Regex("[^a-z0-9]+"), " ").trim()
+
+  /**
+   * Hard Stop:
+   * 1. Clears all queued commands and increments `stopEpoch`.
+   * 2. Signals active AgentLoop (`stopped = true`) and immediately cancels native GPU generation.
+   * 3. Clears TaskMemory, InstantGrammar repeat state, floating status action, and VoiceService partials.
+   */
+  fun stopAll(reason: String = "stopped") {
+    val jobToCancel: Job?
+    val clearedCount: Int
+    synchronized(lock) {
+      val (cleared, nextEpoch) = queueState.clearForStop()
+      clearedCount = cleared
+      epochCounter.set(nextEpoch)
+      currentLoop?.stopped = true
+      currentLoop = null
+      currentCommandNorm = ""
+      jobToCancel = workerJob
+      workerJob = null
+    }
+    TaskMemory.clear()
+    InstantGrammar.clear()
+    CompanionStatus.clearAction()
+    onStopFlushed?.invoke()
+    ModelStore.engine?.cancelActiveTurn()
+    jobToCancel?.cancel()
+    VoiceBus.forceIdle()
+    val detail = if (clearedCount > 0) "$reason (cleared $clearedCount queued)" else reason
+    emitLog(detail)
+  }
+
+  fun submit(
+    context: Context,
+    rawText: String,
+    fromVoice: Boolean = false,
+    supersedeEarlyNorm: String = "",
+    capturedEpoch: Long = -1L,
+  ) {
+    if (capturedEpoch >= 0L && capturedEpoch != epochCounter.get()) {
+      Log.i(TAG, "dropped stale pre-stop utterance: \"$rawText\"")
+      return
+    }
+    val app = context.applicationContext
+    var instruction = rawText.trim()
+    if (instruction.isEmpty()) return
+
+    // Always allow "stop" / "cancel" / "ruko" immediately, even if model/control state is changing!
+    if (AgentLoop.localCommand(instruction) == AgentLoop.Companion.LocalCmd.Stop) {
+      emitLog("heard: $instruction")
+      stopAll("stopped")
+      DiveWidgetProvider.refresh(app)
+      return
+    }
+
+    val ready = ModelStore.engine != null &&
+      ModelStore.loadedModel?.key == ModelStore.selectedModel(app).key
+    if (!ready) {
+      emitLog("model loading \u2014 wait until ready")
+      return
+    }
+    if (ControlService.instance == null) {
+      emitLog("heard: $instruction")
+      emitLog("control off \u2014 enable accessibility first")
+      return
+    }
+
+    val now = SystemClock.elapsedRealtime()
+    var norm = normalizePhrase(instruction)
+
+    if (supersedeEarlyNorm.isNotEmpty()) {
+      if (norm == supersedeEarlyNorm) return
+      if (norm.startsWith("$supersedeEarlyNorm ")) {
+        val tailWords = norm.removePrefix(supersedeEarlyNorm).trim()
+          .replace(Regex("^(?:and|then|aur|phir)\\s+"), "").trim()
+        if (tailWords.isEmpty()) return
+        val approxCut = instruction.length - tailWords.length
+        instruction = if (approxCut in 1 until instruction.length) {
+          instruction.substring(approxCut).trim()
+            .replace(Regex("^(?:and|then|aur|phir)\\s+", RegexOption.IGNORE_CASE), "").trim()
+        } else tailWords
+        norm = normalizePhrase(instruction)
+        if (norm.isEmpty()) return
+        Log.i(TAG, "early-pass continuation chained: \"$instruction\"")
+      } else if (currentCommandNorm == supersedeEarlyNorm) {
+        Log.i(TAG, "early-pass invalidated by full transcript: \"$instruction\"")
+        var oldJob: Job? = null
+        synchronized(lock) {
+          queueState.removeIf { normalizePhrase(it.instruction) == supersedeEarlyNorm }
+          currentLoop?.stopped = true
+          oldJob = workerJob
+          workerJob = null
+        }
+        ModelStore.engine?.cancelActiveTurn()
+        oldJob?.cancel()
+      }
+    }
+
+    if (fromVoice && norm == lastAcceptedCmd && now - lastAcceptedAt < DEDUP_MS) {
+      Log.d(TAG, "deduped rapid duplicate voice transcript: \"$instruction\"")
+      return
+    }
+    lastAcceptedCmd = norm
+    lastAcceptedAt = now
+
+    if (fromVoice) openChainWindow(justWoke = false)
+
+    val localCmd = AgentLoop.localCommand(instruction)
+    val isTier0NavPreempt = localCmd == AgentLoop.Companion.LocalCmd.Home ||
+      localCmd == AgentLoop.Companion.LocalCmd.Back ||
+      localCmd == AgentLoop.Companion.LocalCmd.Recents
+    val preempt = TaskMemory.isCorrection(instruction) || isTier0NavPreempt
+    var position = 0
+    var needWorker = false
+    var jobToCancel: Job? = null
+    var preemptedCount = -1
+
+    synchronized(lock) {
+      val running = workerJob?.isActive == true
+      if (preempt && running) {
+        val (cleared, nextEpoch) = queueState.preemptWith(QueuedCommand(instruction, now))
+        epochCounter.set(nextEpoch)
+        preemptedCount = cleared
+        currentLoop?.stopped = true
+        jobToCancel = workerJob
+        workerJob = null
+        position = 1
+        needWorker = true
+      } else {
+        position = queueState.enqueue(QueuedCommand(instruction, now))
+        if (!running) {
+          needWorker = true
+        }
+      }
+    }
+
+    if (jobToCancel != null) {
+      ModelStore.engine?.cancelActiveTurn()
+      jobToCancel.cancel()
+      val detail = if (preemptedCount > 0) {
+        "preempted by $instruction (cleared $preemptedCount queued)"
+      } else {
+        "preempted by $instruction"
+      }
+      emitLog(detail)
+    }
+
+    if (!needWorker && position >= 1) {
+      emitLog("\u26D3 queued (#$position): $instruction")
+      VoiceBus.notifyChanged()
+      DiveWidgetProvider.refresh(app)
+      return
+    }
+
+    synchronized(lock) {
+      if (workerJob?.isActive == true) return
+      val taskId = VoiceBus.beginTask()
+      activeTaskId = taskId
+      workerJob = scope.launch {
+        drainQueue(app, taskId)
+      }
+    }
+  }
+
+  private suspend fun drainQueue(app: Context, taskId: Long) {
+    try {
+      while (true) {
+        val nextItem = queueState.poll() ?: break
+
+        val next = nextItem.instruction
+        val queueWaitMs = (SystemClock.elapsedRealtime() - nextItem.enqueuedAtElapsed)
+          .coerceAtLeast(0L).toDouble()
+
+        val svc = ControlService.instance
+        if (svc == null) {
+          emitLog("control off \u2014 enable accessibility")
+          queueState.clearForStop()
+          break
+        }
+
+        val remaining = queuedCount()
+        val suffix = if (remaining > 0) " (+$remaining queued)" else ""
+        emitLog("heard: $next")
+        emitLog("\u25B6 $next$suffix")
+        VoiceBus.notifyChanged()
+
+        val selected = ModelStore.selectedModel(app)
+        val liveEngine = ModelStore.engine?.takeIf { ModelStore.loadedModel?.key == selected.key }
+        val agent = AgentLoop(
+          engine = liveEngine,
+          control = svc,
+          log = ::emitLog,
+          confirmOpen = { target ->
+            emitLog("open auto-confirmed (safe): $target")
+            true
+          },
+          engineWait = { ModelStore.awaitEngine(app, 60_000) },
+          warnRisky = { _ -> RiskSound.play(app) },
+          hasQueuedFollowUps = { queuedCount() > 0 },
+        )
+        synchronized(lock) {
+          currentLoop = agent
+          currentCommandNorm = normalizePhrase(next)
+        }
+        try {
+          val outcome = agent.run(next, queueWaitMs = queueWaitMs)
+          if (agent.lastAnswer.isNotEmpty()) {
+            emitLog("answer: ${agent.lastAnswer}")
+          }
+          // Flush stale downstream chain whenever a step misses or user physically takes over!
+          if (!agent.stopped && (!outcome.completed || outcome.userIntervened)) {
+            val dropped = queueState.flushOnMissedStep(
+              completed = outcome.completed && !outcome.userIntervened,
+              dismissed = outcome.dismissed && !outcome.userIntervened,
+            )
+            if (dropped > 0) {
+              emitLog("chain halted after missed step (cleared $dropped queued)")
+              VoiceBus.notifyChanged()
+            }
+          }
+        } catch (e: CancellationException) {
+          throw e
+        } catch (e: Exception) {
+          emitLog("failed: ${e.message}")
+          val dropped = queueState.flushOnMissedStep(completed = false, dismissed = false)
+          if (dropped > 0) {
+            emitLog("chain halted after error (cleared $dropped queued)")
+          }
+        } finally {
+          synchronized(lock) {
+            if (currentLoop === agent) {
+              currentLoop = null
+              currentCommandNorm = ""
+            }
+          }
+          if (chainUntilElapsed > 0L) {
+            openChainWindow(justWoke = false)
+          }
+        }
+      }
+    } finally {
+      synchronized(lock) {
+        if (activeTaskId == taskId) {
+          workerJob = null
+          currentLoop = null
+          currentCommandNorm = ""
+        }
+      }
+      VoiceBus.endTask(taskId)
+      DiveWidgetProvider.refresh(app)
+      if (chainUntilElapsed > 0L) {
+        openChainWindow(justWoke = false)
+      }
+    }
+  }
+}

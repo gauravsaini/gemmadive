@@ -1,0 +1,433 @@
+package com.gemmadive.app
+
+import android.app.ActivityManager
+import android.content.Context
+import android.graphics.Bitmap
+import android.os.SystemClock
+import android.util.Log
+import com.google.ai.edge.litertlm.Backend
+import com.google.ai.edge.litertlm.Content
+import com.google.ai.edge.litertlm.Contents
+import com.google.ai.edge.litertlm.Conversation
+import com.google.ai.edge.litertlm.ConversationConfig
+import com.google.ai.edge.litertlm.Engine
+import com.google.ai.edge.litertlm.EngineConfig
+import com.google.ai.edge.litertlm.ExperimentalApi
+import com.google.ai.edge.litertlm.Message
+import com.google.ai.edge.litertlm.MessageCallback
+import com.google.ai.edge.litertlm.SamplerConfig
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
+
+private const val TAG = "GemmaEngine"
+
+/** LiteRT-LM wrapper with two warm cache slots, concurrent line-by-line
+    action streaming, and immediate out-of-band native cancellation (`cancelActiveTurn`). */
+class GemmaEngine(context: Context, private val modelFile: File) {
+  private val appContext = context.applicationContext
+  private var contextTokens = if (
+    (appContext.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager)?.isLowRamDevice == true
+  ) 4096 else 8192
+  private var warmTokenLimit = if (contextTokens >= 8192) 6000 else 2800
+  private var engine: Engine? = null
+  private val turnLock = Mutex()
+  private var prefaceSlot: Conversation? = null
+  private var prefaceSystem: String? = null
+  private var workSlot: Conversation? = null
+  private var workSystem: String? = null
+  private var activeTaskId: Long = 0
+  private var taskSeq: Long = 0
+
+  @Volatile private var activeStreamingConv: Conversation? = null
+  @Volatile private var activeStopFlag: AtomicBoolean? = null
+  @Volatile private var activeLineChannel: Channel<String>? = null
+
+  /**
+   * Immediately halts any in-flight native GPU decode (`conv.cancelProcess()`) without waiting
+   * for `turnLock` or the next token callback, so `Stop` completes in <50ms instead of ~3s.
+   */
+  fun cancelActiveTurn() {
+    activeStopFlag?.set(true)
+    val conv = activeStreamingConv
+    val ch = activeLineChannel
+    activeStreamingConv = null
+    activeLineChannel = null
+    try { conv?.cancelProcess() } catch (_: Exception) {}
+    try { ch?.close() } catch (_: Exception) {}
+  }
+
+  @OptIn(ExperimentalApi::class)
+  fun load() {
+    try {
+      val started = SystemClock.elapsedRealtimeNanos()
+      engine = createEngine(contextTokens)
+      Log.i(TAG, "engine initialized: ${modelFile.name} (context=$contextTokens load=${elapsedMs(started).toInt()}ms)")
+    } catch (e: Exception) {
+      if (contextTokens <= 4096) throw e
+      Log.w(TAG, "context=$contextTokens init failed (${e.message}); falling back to 4096")
+      contextTokens = 4096
+      warmTokenLimit = 2800
+      engine = createEngine(contextTokens)
+      Log.i(TAG, "engine initialized: ${modelFile.name} (context=$contextTokens fallback)")
+    }
+  }
+
+  @OptIn(ExperimentalApi::class)
+  private fun createEngine(maxTokens: Int): Engine {
+    val cacheDir = File(appContext.cacheDir, "litertlm").apply { mkdirs() }
+    val cfg = EngineConfig(
+      modelPath = modelFile.absolutePath,
+      backend = Backend.GPU(),
+      visionBackend = Backend.GPU(),
+      audioBackend = null,
+      maxNumTokens = maxTokens,
+      cacheDir = cacheDir.absolutePath,
+    )
+    return Engine(cfg).also { it.initialize() }
+  }
+
+  suspend fun prewarm(system: String) {
+    turnLock.withLock {
+      val eng = engine ?: return@withLock
+      ensurePreface(eng, system)
+    }
+  }
+
+  suspend fun beginTask(): Long = turnLock.withLock {
+    closeWork()
+    activeTaskId = ++taskSeq
+    val preface = prefaceSlot
+    val system = prefaceSystem
+    val eng = engine
+    if (preface != null && system != null && eng != null && preface.isAlive) {
+      workSlot = cloneOrCreate(eng, preface, system)
+      workSystem = system
+    }
+    activeTaskId
+  }
+
+  suspend fun endTask(taskId: Long? = null) {
+    withTimeoutOrNull(300L) {
+      turnLock.withLock {
+        if (taskId == null || taskId == activeTaskId) closeWork()
+      }
+    }
+  }
+
+  suspend fun runTurn(system: String, text: String, image: Bitmap?, maxTokens: Int = 800): String =
+    streamTurn(system = system, text = text, image = image, maxTokens = maxTokens) { true }
+
+  /**
+   * Stream complete lines to `onLine` as tokens arrive from the GPU decoder.
+   * Returning `false` from `onLine` stops further line dispatch and cancels any
+   * remaining token generation on this turn.
+   */
+  @OptIn(ExperimentalApi::class)
+  suspend fun streamTurn(
+    system: String,
+    text: String,
+    image: Bitmap?,
+    maxTokens: Int = 640,
+    onLine: suspend (String) -> Boolean,
+  ): String = turnLock.withLock {
+    val eng = engine ?: throw IllegalStateException("engine not loaded")
+    val contents = mutableListOf<Content>()
+    val encodeStart = SystemClock.elapsedRealtimeNanos()
+    val imageBytes = image?.let { encodeImage(it) }
+    val encodeMs = elapsedMs(encodeStart)
+    if (imageBytes != null) contents.add(Content.ImageBytes(imageBytes))
+    contents.add(Content.Text(text))
+
+    var overflowRetries = 0
+    while (true) {
+      val preface = ensurePreface(eng, system)
+      var conv = workSlot
+      val currentTokens = try { conv?.getTokenCount() } catch (_: Exception) { null }
+      if (conv != null && (!conv.isAlive || workSystem != system || (currentTokens ?: 0) > warmTokenLimit)) {
+        Log.i(TAG, "work cache slot reset (tokens=${currentTokens ?: -1})")
+        closeWork()
+        conv = null
+      }
+      if (conv == null) {
+        conv = cloneOrCreate(eng, preface, system)
+        workSlot = conv
+        workSystem = system
+      }
+      val before = try { conv.getTokenCount() } catch (_: Exception) { -1 }
+      var emittedAnyLine = false
+      try {
+        val inferStart = SystemClock.elapsedRealtimeNanos()
+        val streamed = streamOnce(conv, contents, maxTokens, inferStart) { line ->
+          emittedAnyLine = true
+          onLine(line)
+        }
+        val wallMs = elapsedMs(inferStart)
+        val netInferMs = (wallMs - streamed.handlerMs).coerceAtLeast(1.0)
+        val firstLineMs = if (streamed.firstLineMs > 0.0) streamed.firstLineMs else netInferMs
+        val after = try { conv.getTokenCount() } catch (_: Exception) { -1 }
+        PerfAnalytics.current()?.addModel(
+          inferMs = netInferMs,
+          imageEncodeMs = encodeMs,
+          beforeTokens = before,
+          afterTokens = after,
+          promptChars = text.length,
+          replyChars = streamed.fullReply.length,
+          imageBytes = imageBytes?.size ?: 0,
+          width = image?.width ?: 0,
+          height = image?.height ?: 0,
+          firstLineMs = firstLineMs,
+        )
+        Log.i(
+          TAG,
+          "stream turn ok (tokens=$before->$after, infer=${netInferMs.toInt()}ms, " +
+            "firstLine=${firstLineMs.toInt()}ms, overlapped=${streamed.handlerMs.toInt()}ms, " +
+            "image=${imageBytes?.size ?: 0}B)"
+        )
+        if (streamed.cancelledEarly) {
+          closeWork()
+        }
+        return@withLock streamed.fullReply
+      } catch (e: CancellationException) {
+        closeWork()
+        throw e
+      } catch (e: Exception) {
+        closeWork()
+        if (!emittedAnyLine && overflowRetries < 1 && isContextOverflow(e)) {
+          overflowRetries++
+          Log.i(TAG, "context full — reset work slot and retrying turn")
+          continue
+        }
+        throw e
+      }
+    }
+    throw IllegalStateException("unreachable")
+  }
+
+  private data class StreamResult(
+    val fullReply: String,
+    val firstLineMs: Double,
+    val handlerMs: Double,
+    val cancelledEarly: Boolean,
+  )
+
+  private suspend fun streamOnce(
+    conv: Conversation,
+    contents: List<Content>,
+    maxTokens: Int,
+    inferStartNs: Long,
+    onLine: suspend (String) -> Boolean,
+  ): StreamResult {
+    val lineChannel = Channel<String>(Channel.UNLIMITED)
+    val doneSignal = CompletableDeferred<Throwable?>()
+    val fullSb = StringBuilder()
+    val lineBuf = StringBuilder()
+    val cbLock = Any()
+    val firstLineBits = AtomicLong(0L)
+    val stopRequested = AtomicBoolean(false)
+
+    activeStreamingConv = conv
+    activeStopFlag = stopRequested
+    activeLineChannel = lineChannel
+
+    conv.sendMessageAsync(
+      Contents.of(contents),
+      object : MessageCallback {
+        override fun onMessage(message: Message) {
+          if (stopRequested.get()) return
+          synchronized(cbLock) {
+            if (fullSb.length >= 16_000) return
+            for (part in message.contents.contents) {
+              val chunk = (part as? Content.Text)?.text ?: continue
+              val room = 16_000 - fullSb.length
+              if (room <= 0) break
+              val slice = if (chunk.length > room) chunk.substring(0, room) else chunk
+              fullSb.append(slice)
+              lineBuf.append(slice)
+              while (true) {
+                val nl = lineBuf.indexOf("\n")
+                if (nl < 0) break
+                val line = lineBuf.substring(0, nl).trim()
+                lineBuf.delete(0, nl + 1)
+                if (line.isNotEmpty()) {
+                  firstLineBits.compareAndSet(0L, elapsedMs(inferStartNs).toRawBits())
+                  lineChannel.trySend(line)
+                }
+              }
+            }
+          }
+        }
+
+        override fun onDone() {
+          synchronized(cbLock) {
+            val tail = lineBuf.toString().trim()
+            lineBuf.setLength(0)
+            if (!stopRequested.get() && tail.isNotEmpty()) {
+              firstLineBits.compareAndSet(0L, elapsedMs(inferStartNs).toRawBits())
+              lineChannel.trySend(tail)
+            }
+          }
+          lineChannel.close()
+          doneSignal.complete(null)
+        }
+
+        override fun onError(throwable: Throwable) {
+          lineChannel.close()
+          doneSignal.complete(throwable)
+        }
+      },
+      emptyMap<String, Any>(),
+      maxOutputToken = maxTokens,
+    )
+
+    var handlerMs = 0.0
+    var cancelledEarly = false
+    try {
+      for (line in lineChannel) {
+        if (stopRequested.get()) {
+          cancelledEarly = true
+          break
+        }
+        val hStart = SystemClock.elapsedRealtimeNanos()
+        val keepGoing = try {
+          onLine(line)
+        } finally {
+          handlerMs += elapsedMs(hStart)
+        }
+        if (!keepGoing || stopRequested.get()) {
+          stopRequested.set(true)
+          cancelledEarly = true
+          try { conv.cancelProcess() } catch (_: Exception) {}
+          break
+        }
+      }
+      if (stopRequested.get()) cancelledEarly = true
+      val err = withTimeoutOrNull(if (cancelledEarly) 180L else 60_000L) {
+        doneSignal.await()
+      }
+      if (err != null && !cancelledEarly) {
+        throw err
+      }
+    } catch (e: CancellationException) {
+      stopRequested.set(true)
+      try { conv.cancelProcess() } catch (_: Exception) {}
+      throw e
+    } finally {
+      if (activeStreamingConv === conv) activeStreamingConv = null
+      if (activeStopFlag === stopRequested) activeStopFlag = null
+      if (activeLineChannel === lineChannel) activeLineChannel = null
+    }
+
+    val reply = synchronized(cbLock) { fullSb.toString() }
+    val firstLineMs = firstLineBits.get().let { if (it == 0L) 0.0 else Double.fromBits(it) }
+    return StreamResult(
+      fullReply = reply,
+      firstLineMs = firstLineMs,
+      handlerMs = handlerMs,
+      cancelledEarly = cancelledEarly,
+    )
+  }
+
+  private fun isContextOverflow(e: Exception): Boolean {
+    val m = (e.message ?: "").lowercase()
+    return "context window" in m || "not enough space" in m || "max number of tokens" in m
+  }
+
+  private fun elapsedMs(startNs: Long): Double =
+    (SystemClock.elapsedRealtimeNanos() - startNs) / 1_000_000.0
+
+  private fun encodeImage(bmp: Bitmap): ByteArray {
+    return try {
+      val out = ByteArrayOutputStream(64 * 1024)
+      val shortEdge = minOf(bmp.width, bmp.height)
+      val quality = if (shortEdge <= 720) 42 else 33
+      if (bmp.compress(Bitmap.CompressFormat.JPEG, quality, out)) out.toByteArray()
+      else ImageUtils.encodeTga(bmp)
+    } catch (_: Exception) {
+      ImageUtils.encodeTga(bmp)
+    }
+  }
+
+  private fun ensurePreface(eng: Engine, system: String): Conversation {
+    val current = prefaceSlot
+    if (current != null && current.isAlive && prefaceSystem == system) return current
+    try { current?.close() } catch (_: Exception) {}
+    prefaceSlot = null
+    prefaceSystem = null
+    val conv = createConversation(eng, system)
+    prefaceSlot = conv
+    prefaceSystem = system
+    Log.i(TAG, "preface cache slot warm (${try { conv.getTokenCount() } catch (_: Exception) { -1 }} tokens)")
+    return conv
+  }
+
+  private fun cloneOrCreate(eng: Engine, preface: Conversation, system: String): Conversation {
+    try {
+      val clone = preface.clone()
+      if (clone.isAlive) {
+        Log.i(TAG, "work cache slot cloned from warm preface (${try { clone.getTokenCount() } catch (_: Exception) { -1 }} tokens)")
+        return clone
+      }
+      try { clone.close() } catch (_: Exception) {}
+    } catch (e: Exception) {
+      Log.w(TAG, "preface clone failed: ${e.message}; recreating warm slot")
+    }
+    val conv = createConversation(eng, system)
+    Log.i(TAG, "work cache slot recreated with warm preface (${try { conv.getTokenCount() } catch (_: Exception) { -1 }} tokens)")
+    return conv
+  }
+
+  private fun createConversation(eng: Engine, system: String): Conversation {
+    return try {
+      eng.createConversation(
+        ConversationConfig(
+          samplerConfig = SamplerConfig(topK = 64, topP = 0.95, temperature = 0.1),
+          systemInstruction = Contents.of(listOf(Content.Text(system))),
+          prefillPrefaceOnInit = true,
+        )
+      )
+    } catch (e: Exception) {
+      Log.w(TAG, "prefill preface init failed: ${e.message}; using plain warm slot")
+      eng.createConversation(
+        ConversationConfig(
+          samplerConfig = SamplerConfig(topK = 64, topP = 0.95, temperature = 0.1),
+          systemInstruction = Contents.of(listOf(Content.Text(system))),
+        )
+      )
+    }
+  }
+
+  private fun closeWork() {
+    val conv = workSlot ?: return
+    workSlot = null
+    workSystem = null
+    try { conv.close() } catch (_: Exception) {}
+  }
+
+  fun close() {
+    cancelActiveTurn()
+    closeWork()
+    try { prefaceSlot?.close() } catch (_: Exception) {}
+    prefaceSlot = null
+    prefaceSystem = null
+    try { engine?.close() } catch (_: Exception) {}
+    engine = null
+  }
+
+  suspend fun closeSafely() {
+    cancelActiveTurn()
+    turnLock.withLock { close() }
+  }
+}
+
+/** Process-scoped model handle so the background voice service reuses the loaded engine. */
+object EngineHolder {
+  @Volatile var engine: GemmaEngine? = null
+}

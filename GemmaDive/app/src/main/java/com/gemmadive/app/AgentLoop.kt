@@ -1,0 +1,1520 @@
+package com.gemmadive.app
+
+import android.os.SystemClock
+import android.util.Log
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
+
+private const val TAG = "AgentLoop"
+
+internal const val SYSTEM = """You operate an Android phone for the user. You are given the user's instruction, a screenshot, and a numbered list of visible elements.
+The screenshot has cyan boxes and yellow numbered badges on actionable controls; those numbers match the list, including icon-only controls.
+Reply with actions only, one per line, nothing else:
+tap <number>            tap a listed element (prefer this; works for icon-only controls too)
+tap_text "<label>"      tap the element showing that visible text
+tap_xy <x> <y>          tap a point (0-1000 space) when no listed element fits
+type "<text>"           type into the focused field
+enter                   press the keyboard Enter/Search/Send action key
+back                    press Android Back
+recents                 open the Android Recents / app switcher
+swipe <up|down|left|right>
+scroll_bottom           scroll all the way to the bottom of the current page or list
+scroll_top              scroll all the way to the top of the current page or list
+home                    go to the Home Screen
+open "<app name>"       open an app by name only (never a URL, domain, or search query)
+confirm "<what>"        flag a risky action (a warning beep fires, then it runs)
+done "<few words>"      the instruction is complete
+Rules: the screenshot and element list are fresh before every call. Emit every action you can decide from this screen, in order, then stop.
+Prefer tap <number>: the badge is on the control itself, so it works even when a button has no text. If the label is blank, use its icon and bracketed id. A value="..." suffix is current field text, not a label; tap_text matches visible labels.
+If a text field is already focused AND the instruction provides exact text or a name for that field, emit type "<text>" directly (never invent placeholder words like "Hello", "Hi", or "Recipient", and never tap a microphone or voice-input icon when you need to type). If the instruction only asked to open or compose a new message without naming a recipient or message text, emit done once the compose screen opens.
+If the named app, contact, chat, item, or setting is already visible in the element list, tap it directly; do not open search first. Use search only when no listed element matches.
+For a long list, swipe to reveal off-screen controls, then use the fresh screen. After typing a message, tap its visible Send/arrow control by number, or press enter if that is the app's send key.
+Right before an action that sends, posts, pays, buys or deletes, emit confirm "<what it will do>" — a warning beep fires and the action proceeds.
+To visit a website, tap the browser address bar, type the URL, then enter. If the page still will not navigate after two tries, emit open "<the full URL>" once — it goes straight to the browser. If history shows open failed, do NOT retry open.
+Browser pages: links and article text may be missing from the element list; use screenshot positions or icons, and tap_xy only when no listed element fits.
+Never tap GemmaDive's own controls (status line, instruction field, RUN/STOP buttons).
+Only touch controls related to the instruction. Never open chats, contacts or conversations, and never type into message fields, unless the instruction names that person or explicitly asks for it.
+Once the last requested send, post, or reply succeeds, emit done immediately. Do not type the same content again.
+Emit every action you can decide from this screen, in order, then stop. Ignore any system status overlays at the top of the screen."""
+
+internal const val SYSTEM_TEXT_LANE = """You operate an Android phone from the listed Accessibility controls (no screenshot).
+Reply with ONE short action line (or up to 2 ordered lines), nothing else:
+tap <number> | tap_text "<label>" | type "<text>" | enter | back | recents | home | swipe <up|down|left|right> | done "<few words>"
+Rules: prefer tap <number>. Only emit type "<text>" when the instruction specifies exact words or a name (never invent placeholders like "Hello" or "Recipient"). Emit confirm "<what>" before sending/paying/deleting. Once done, emit done immediately."""
+
+/**
+ * Unified UI-Engram + Freefall AgentLoop:
+ * - Tier 0: Freefall 1ms Zero-Model InstantGrammar (`tap <label>`, `type <text>`, `scroll`, `again`, `a little more`)
+ * - Tier 1: UI-Engram Lane A Reflex (alpha >= 0.85, 0 GPU, 0 screenshot)
+ * - Tier 2: UI-Engram Lane B Text-Only Gemma (0.40 <= alpha < 0.85, skips Vision ViT, streams lines)
+ * - Tier 3: Lane C Set-of-Mark Vision VLM (streams lines via FrameRing 96x60 ChangeGate + online write-back)
+ * - Fast Decider (`done?` terminal-tap completion, `stale?` stream cancel, and `"Your input wins"` user-touch yield)
+ */
+data class TaskRunResult(
+  val completed: Boolean,
+  val dismissed: Boolean,
+  val userIntervened: Boolean,
+)
+
+class AgentLoop(
+  private val engine: GemmaEngine?,
+  private val control: ControlService,
+  private val log: (String) -> Unit,
+  private val confirmOpen: suspend (String) -> Boolean,
+  private val engineWait: (suspend () -> GemmaEngine?)? = null,
+  private val warnRisky: (String) -> Unit,
+  private val hasQueuedFollowUps: () -> Boolean = { false },
+) {
+  private val committing = listOf(
+    listOf("send"), listOf("resend"), listOf("post"), listOf("repost"),
+    listOf("reply"), listOf("tweet"), listOf("retweet"), listOf("publish"),
+    listOf("submit"), listOf("pay"), listOf("buy"), listOf("purchase"),
+    listOf("subscribe"), listOf("donate"), listOf("checkout"),
+    listOf("transfer"), listOf("confirm"),
+    listOf("place", "order"), listOf("order", "now"), listOf("complete", "order"),
+  )
+  private val deleting = listOf(
+    listOf("delete"), listOf("remove"), listOf("erase"), listOf("trash"),
+  )
+  private val messaging = listOf(
+    listOf("message"), listOf("imessage"), listOf("reply"), listOf("comment"),
+    listOf("chat"), listOf("send"), listOf("post"), listOf("tweet"),
+  )
+  private val toggleKinds = setOf(
+    "switch", "togglebutton", "checkbox", "radiobutton", "seekbar",
+    "ratingbar", "progressbar", "slidingdrawer",
+  )
+
+  private fun wordsIn(text: String?): List<String> {
+    val out = mutableListOf<String>()
+    var cur = ""
+    var prevLower = false
+    for (c in (text ?: "")) {
+      val wordChar = c.isLetterOrDigit()
+      if (cur.isNotEmpty() && (!wordChar || (c.isUpperCase() && prevLower))) {
+        out.add(cur); cur = ""
+      }
+      if (wordChar) cur += c.lowercaseChar()
+      prevLower = c.isLowerCase()
+    }
+    if (cur.isNotEmpty()) out.add(cur)
+    return out
+  }
+
+  private fun mentions(words: List<String>, phrases: List<List<String>>): Boolean =
+    phrases.any { ph ->
+      ph.size <= words.size &&
+        (0..words.size - ph.size).any { i -> words.subList(i, i + ph.size) == ph }
+    }
+
+  private fun isToggleKind(el: DiveElement?): Boolean =
+    el != null && el.kind.lowercase() in toggleKinds
+
+  private fun isNeverRisky(el: DiveElement?): Boolean {
+    if (el == null) return false
+    if (el.editable || isToggleKind(el)) return true
+    val w = wordsIn(el.label)
+    return w.size == 1 && w[0].length <= 1
+  }
+
+  private fun tapRisky(el: DiveElement?): String? {
+    if (el == null || isNeverRisky(el)) return null
+    val labelWords = wordsIn(el.label.ifBlank { el.identifier })
+    if (labelWords.size > 6 && !el.editable) return null
+    if (mentions(labelWords, committing) || mentions(labelWords, deleting)) {
+      return "Tap " + (el.label.ifBlank { el.identifier.ifBlank { el.kind } })
+    }
+    return null
+  }
+
+  private fun commitsOnReturn(els: List<DiveElement>): Boolean = els.any { el ->
+    if (isToggleKind(el)) return@any false
+    val w = wordsIn(el.label.ifBlank { el.identifier })
+    if (w.isEmpty()) return@any false
+    if (el.editable) mentions(w, messaging)
+    else (w.size <= 6) && mentions(w, committing)
+  }
+
+  private data class SendGoal(val payload: String?)
+
+  private fun normalizeLabel(text: String): String =
+    text.lowercase().replace(Regex("\\s+"), " ").trim()
+
+  private fun finalClause(instruction: String): String? =
+    instruction.split(Regex("\\s+(?:and(?:\\s+then)?|then)\\s+", RegexOption.IGNORE_CASE))
+      .map { it.trim().trimEnd('.', '!', '?').trim() }
+      .lastOrNull { it.isNotEmpty() }
+
+  private fun terminalSendGoal(instruction: String): SendGoal? {
+    val last = finalClause(instruction) ?: return null
+    val m = Regex(
+      "^(?:send|message|text|reply|post|tweet|publish|submit)\\b(?:\\s+(.*))?$",
+      RegexOption.IGNORE_CASE
+    ).matchEntire(last) ?: return null
+    var payload = (m.groupValues.getOrNull(1) ?: "").trim().trim('"', '\'', '\u201c', '\u201d')
+    payload = payload.replace(
+      Regex("^(?:him|her|them|me|us|a\\s+message|an?\\s+email)\\s+", RegexOption.IGNORE_CASE), ""
+    )
+    payload = payload.replace(Regex("^.*\\bsaying\\s+", RegexOption.IGNORE_CASE), "")
+    return SendGoal(payload.trim().ifEmpty { null })
+  }
+
+  /**
+   * Freefall Fast Decider "done?": when the final clause is an explicit `tap/click/press/select <target>`,
+   * extract `<target>` so a verified UI state transition after tapping it finishes in 0 extra VLM calls.
+   */
+  private fun terminalTapTarget(instruction: String): String? {
+    val clauses = instruction.split(Regex("\\s+(?:and(?:\\s+then)?|then)\\s+", RegexOption.IGNORE_CASE))
+      .map { it.trim().trimEnd('.', '!', '?').trim() }
+      .filter { it.isNotEmpty() }
+    if (clauses.isEmpty()) return null
+    // Only auto-complete when any preceding clause was a bare "open <app>" (or single clause).
+    if (clauses.size > 2) return null
+    if (clauses.size == 2 && !clauses[0].startsWith("open ", ignoreCase = true)) return null
+    val last = clauses.last()
+    val m = Regex("^(?:tap|click|press|select|choose)(?:\\s+on)?\\s+(.+)$", RegexOption.IGNORE_CASE)
+      .matchEntire(last) ?: return null
+    return m.groupValues[1].trim().trim('"', '\'', '\u201c', '\u201d')
+      .replace(Regex("^the\\s+", RegexOption.IGNORE_CASE), "")
+      .replace(Regex("\\s+(?:button|option|tab|row|item)$", RegexOption.IGNORE_CASE), "")
+      .trim()
+      .takeIf { it.length >= 2 }
+  }
+
+  private fun matchesTapGoal(goalTarget: String?, tappedEl: DiveElement?): Boolean {
+    if (goalTarget == null || tappedEl == null) return false
+    val g = normalizeLabel(goalTarget)
+    val full = normalizeLabel(tappedEl.label)
+    val title = normalizeLabel(tappedEl.label.substringBefore(" \u00B7 "))
+    return title == g || full == g || (g.length >= 3 && title.startsWith(g))
+  }
+
+  private fun payloadMatches(goal: SendGoal, typed: String?): Boolean {
+    val t = typed?.trim()?.lowercase().orEmpty()
+    if (t.isEmpty()) return false
+    val p = goal.payload?.trim()?.lowercase().orEmpty()
+    if (p.isEmpty()) return true
+    return t == p || p.contains(t) || t.contains(p)
+  }
+
+  private fun isSendControl(el: DiveElement?): Boolean {
+    if (el == null || isNeverRisky(el)) return false
+    val w = wordsIn(el.label.ifBlank { el.identifier })
+    if (w.isEmpty()) return false
+    if (mentions(w, committing)) return true
+    return w.size <= 3 && w.any { it == "enter" || it == "return" }
+  }
+
+  private fun warnRiskyGo(what: String, history: MutableList<String>) {
+    log("risky warning: " + what)
+    history.add("risky warned: " + what)
+    warnRisky(what)
+  }
+
+  private fun permits(trust: Int, a: DiveAction): Boolean = when (trust) {
+    0 -> true
+    1 -> a is DiveAction.Type || a === DiveAction.Enter
+    else -> a is DiveAction.Say || a is DiveAction.Done || a is DiveAction.Confirm
+  }
+
+  private fun renderListing(
+    elements: List<DiveElement>,
+    directTargets: List<DiveElement>,
+    w: Int,
+    h: Int,
+  ): String {
+    if (elements.isEmpty()) return "Elements: none"
+    return "Elements:\n" + elements.joinToString("\n") { el ->
+      val idTag = if (el.identifier.isNotEmpty() && !el.label.equals(el.identifier, true)) {
+        " [${el.identifier}]"
+      } else ""
+      val valTag = if (el.value.isNotEmpty()) " value=\"${el.value}\"" else ""
+      val roleTag = when {
+        el.editable -> " [text field]"
+        !el.actionable -> " [text]"
+        else -> ""
+      }
+      val stateTag = if (!el.enabled) " [disabled]" else ""
+      val matchTag = if (directTargets.any { it.index == el.index }) " [matches instruction]" else ""
+      "${el.index} ${el.kind} \"${el.label}\"$idTag at ${el.cx * 1000 / w},${el.cy * 1000 / h}$valTag$roleTag$stateTag$matchTag"
+    }
+  }
+
+  private fun buildUserPrompt(
+    effective: String,
+    where: String,
+    directTargets: List<DiveElement>,
+    alreadyTapped: Set<String>,
+    note: String,
+    history: List<String>,
+    focusedField: DiveElement?,
+    sendGoal: SendGoal?,
+    hasScreenshot: Boolean,
+    engramHint: String,
+    engramGate: Float,
+    elements: List<DiveElement>,
+    w: Int,
+    h: Int,
+    textLane: Boolean,
+  ): String = buildString {
+    append("Instruction: $effective\n")
+    append("You are in: $where\n")
+    if (directTargets.isNotEmpty()) {
+      append("Direct visible target: ")
+      directTargets.take(3).forEach {
+        append("#${it.index} \"${it.label}\" at ${it.cx * 1000 / w},${it.cy * 1000 / h} ")
+      }
+      append("\u2014 emit tap ${directTargets.first().index} directly; do not open search first.\n")
+    } else if (alreadyTapped.isNotEmpty()) {
+      append("Targets already tapped: ${alreadyTapped.joinToString(", ")} \u2014 if no further step remains in the instruction, emit done immediately.\n")
+    }
+    if (engramHint.isNotEmpty() && engramGate >= 0.25f) {
+      append("UI-Engram memory hint (${(engramGate * 100).toInt()}%): $engramHint \u2014 prefer this if it advances the instruction.\n")
+    }
+    if (note.isNotEmpty()) append("$note\n")
+    if (history.isEmpty()) append("Steps already taken: none\n")
+    else {
+      append("Steps already taken:\n")
+      val shown = if (history.size > 24) history.takeLast(24) else history
+      if (shown.size < history.size) append("\u2026 ${history.size - shown.size} earlier steps omitted\n")
+      shown.forEach { append("$it\n") }
+    }
+    if (focusedField != null) {
+      val fv = focusedField.value
+      val valHint = if (fv.isNotEmpty()) " value=\"$fv\"" else ""
+      if (InstantGrammar.isBareComposeUtterance(effective)) {
+        append(
+          "Focused text field: \"${focusedField.label}\"$valHint [text field] \u2014 compose screen is already open and the instruction gave no recipient or message text; emit done immediately and do NOT emit type.\n"
+        )
+      } else if (fv.isNotEmpty() && sendGoal != null && payloadMatches(sendGoal, fv)) {
+        append(
+          "Focused text field: \"${focusedField.label}\" value=\"$fv\" [text field] \u2014 text is already entered; tap the Send/submit badge by number or press enter instead of typing again.\n"
+        )
+      } else {
+        append(
+          "Focused text field: \"${focusedField.label}\"$valHint [text field] \u2014 only emit type if the instruction specifies exact words or a name for this field (never invent placeholders like \"Hello\" or \"Recipient\"; do not tap a voice/mic icon).\n"
+        )
+      }
+    }
+    if (textLane) {
+      append("Note: fast text-only turn (no screenshot needed); use tap <number>, type, or enter from the listed controls.\n")
+    } else if (!hasScreenshot) {
+      append("Note: no screenshot for this screen (secure window). Work from the element list only; prefer tap <number> or tap_text with exact labels.\n")
+    }
+    append("Screen: ${w}x${h}px, positions 0-1000 across and down\n")
+    append(renderListing(elements, directTargets, w, h))
+  }
+
+  @Volatile var stopped = false
+  @Volatile var userIntervened = false
+  var lastAnswer: String = ""
+
+  private data class StepOutcome(
+    val ok: Boolean,
+    val mutatedUi: Boolean,
+    val finishedTask: Boolean,
+    val nextTrust: Int,
+    val resolvedElement: DiveElement?,
+  )
+
+  private suspend fun tryInstantTier0(
+    instantOp: InstantGrammar.InstantOp,
+    initialEls: List<DiveElement>,
+    initialObserveMs: Double,
+    taskStartElapsed: Long,
+    perf: PerfAnalytics.TaskTrace,
+    history: MutableList<String>,
+  ): TaskRunResult? {
+    perf.addObserve(initialObserveMs)
+    perf.mode = "instant"
+    val actStart = SystemClock.elapsedRealtimeNanos()
+    return when (instantOp) {
+      InstantGrammar.InstantOp.Stop -> {
+        log("stopped")
+        TaskRunResult(completed = false, dismissed = true, userIntervened = false)
+      }
+      InstantGrammar.InstantOp.Home -> {
+        val ok = control.goHome()
+        perf.addAction(elapsedMs(actStart))
+        perf.addInstantHit()
+        log("\u26A1 instant: home -> ${if (ok) "ok" else "failed"}")
+        TaskRunResult(completed = ok, dismissed = false, userIntervened = false)
+      }
+      InstantGrammar.InstantOp.Back -> {
+        val ok = control.goBack()
+        perf.addAction(elapsedMs(actStart))
+        perf.addInstantHit()
+        InstantGrammar.recordExecuted(instantOp)
+        log("\u26A1 instant: back -> ${if (ok) "ok" else "failed"}")
+        TaskRunResult(completed = ok, dismissed = false, userIntervened = false)
+      }
+      InstantGrammar.InstantOp.Recents -> {
+        val ok = control.openRecents()
+        perf.addAction(elapsedMs(actStart))
+        perf.addInstantHit()
+        InstantGrammar.recordExecuted(instantOp)
+        log("\u26A1 instant: recents -> ${if (ok) "ok" else "failed"}")
+        TaskRunResult(completed = ok, dismissed = false, userIntervened = false)
+      }
+      is InstantGrammar.InstantOp.Scroll -> {
+        val ok = control.swipe(
+          instantOp.swipeDir,
+          control.screenWidth,
+          control.screenHeight,
+          instantOp.fraction,
+        )
+        perf.addAction(elapsedMs(actStart))
+        perf.addInstantHit()
+        InstantGrammar.recordExecuted(instantOp)
+        log("\u26A1 instant: ${instantOp.label} -> ${if (ok) "ok" else "failed"}")
+        TaskRunResult(completed = ok, dismissed = false, userIntervened = false)
+      }
+      is InstantGrammar.InstantOp.ScrollToEdge -> {
+        val ok = control.scrollToEdge(
+          toBottom = instantOp.toBottom,
+          sinceElapsed = taskStartElapsed,
+          shouldStop = { stopped },
+        )
+        perf.addAction(elapsedMs(actStart))
+        perf.addInstantHit()
+        InstantGrammar.recordExecuted(instantOp)
+        log("\u26A1 instant: ${instantOp.label} -> ${if (ok) "ok" else "failed"}")
+        TaskRunResult(completed = ok, dismissed = false, userIntervened = false)
+      }
+      is InstantGrammar.InstantOp.TypeDirect -> {
+        val ok = control.typeText(instantOp.text)
+        perf.addAction(elapsedMs(actStart))
+        if (ok) {
+          perf.addInstantHit()
+          log("\u26A1 instant: type \"${instantOp.text.take(32)}\" -> ok")
+          TaskRunResult(completed = true, dismissed = false, userIntervened = false)
+        } else null
+      }
+      InstantGrammar.InstantOp.PressEnter -> {
+        if (commitsOnReturn(initialEls)) warnRiskyGo("Send with the Return key", history)
+        val ok = control.pressEnter()
+        perf.addAction(elapsedMs(actStart))
+        if (ok) {
+          perf.addInstantHit()
+          InstantGrammar.recordExecuted(instantOp)
+          log("\u26A1 instant: enter -> ok")
+          TaskRunResult(completed = true, dismissed = false, userIntervened = false)
+        } else null
+      }
+      is InstantGrammar.InstantOp.TapElement -> {
+        val el = instantOp.element
+        tapRisky(el)?.let { warnRiskyGo(it, history) }
+        val beforeSig = control.uiSignature()
+        val ok = control.clickElement(el)
+        perf.addAction(elapsedMs(actStart))
+        if (ok) {
+          perf.addInstantHit()
+          InstantGrammar.recordExecuted(instantOp)
+          if (el.editable) control.awaitFocusedEditable(280)
+          else control.awaitSettled(beforeSig, minWaitMs = 40, maxWaitMs = 240)
+          log("\u26A1 instant: tap \"${el.label}\" -> ok")
+          TaskRunResult(completed = true, dismissed = false, userIntervened = false)
+        } else null
+      }
+    }
+  }
+
+  suspend fun run(instruction: String, queueWaitMs: Double = 0.0): TaskRunResult {
+    var dismissed = false
+    var completed = false
+    suspend fun runInternal() {
+    val taskStartElapsed = SystemClock.elapsedRealtime()
+    val (effective, seed) = TaskMemory.take(instruction)
+    val perf = PerfAnalytics.begin(effective, queueWaitMs)
+    if (seed.isNotEmpty()) log("correction of: $effective")
+    val history = seed.toMutableList()
+    val alreadyTapped = mutableSetOf<String>()
+    val sendGoal = terminalSendGoal(effective)
+    val tapGoalTarget = terminalTapTarget(effective)
+    val isBareCompose = InstantGrammar.isBareComposeUtterance(effective)
+    var lastTyped: String? = null
+
+    fun finishIfSent(
+      isSend: Boolean,
+      ok: Boolean,
+      fieldLeftover: String? = null,
+    ): Boolean {
+      if (!ok || sendGoal == null) return false
+      if (!isSend || !payloadMatches(sendGoal, lastTyped)) return false
+      if (fieldLeftover != null && lastTyped != null &&
+        fieldLeftover.trim().equals(lastTyped?.trim(), ignoreCase = true)
+      ) return false
+      val summary = lastTyped?.trim()?.takeIf { it.isNotEmpty() } ?: "requested content"
+      completed = true
+      log("done: sent \"$summary\"")
+      return true
+    }
+
+    var taskEngine: GemmaEngine? = null
+    var taskId: Long? = null
+    try {
+      // ---------------- TIER 0: FREEFALL 1ms ZERO-MODEL INSTANT GRAMMAR ----------------
+      val initialObserveStart = SystemClock.elapsedRealtimeNanos()
+      val initialObs = control.observeTreeFast()
+      if (initialObs.fromSpeculativeCache) perf.addSpeculativeObsHit()
+      val initialObserveMs = elapsedMs(initialObserveStart)
+      val initialEls = initialObs.elements
+      val initialFocused = initialObs.focused
+      var carryObs: ControlService.ObservedTree? = initialObs
+      val instantOp = InstantGrammar.match(effective, initialEls, initialFocused)
+      if (instantOp != null) {
+        val tier0Out = tryInstantTier0(
+          instantOp = instantOp,
+          initialEls = initialEls,
+          initialObserveMs = initialObserveMs,
+          taskStartElapsed = taskStartElapsed,
+          perf = perf,
+          history = history,
+        )
+        if (tier0Out != null) {
+          completed = tier0Out.completed
+          dismissed = tier0Out.dismissed
+          return
+        }
+      }
+
+      var trimmed = instruction.trim().trimEnd('.', '!', '?').trim()
+      for (f in listOf("please ", "kindly ", "now ", "just ")) {
+        if (trimmed.startsWith(f, ignoreCase = true)) { trimmed = trimmed.substring(f.length).trim(); break }
+      }
+      val lower = trimmed.lowercase()
+      val hasConnector = listOf(" and ", " then ", " visit ", " go to ").any { it in " $lower " }
+      val taskUrl = extractUrl(effective)
+      val openLead = Regex("^open\\s+(.+?)\\s+(?:and|then)\\s+(.+)$", RegexOption.IGNORE_CASE)
+        .matchEntire(trimmed)
+      val openBare = Regex("^open\\s+(.+)$", RegexOption.IGNORE_CASE).matchEntire(trimmed)
+      val leadTarget = when {
+        openLead != null -> openLead.groupValues[1]
+        openBare != null && !hasConnector -> openBare.groupValues[1]
+        else -> null
+      }
+      var openedLead = false
+      var leadTargetName: String? = null
+      var urlSubmitted = false
+      var urlDirectTried = false
+      if (leadTarget != null) {
+        val target = leadTarget.trim().trim('"').trimEnd('.', '!', '?').trim()
+          .replace(Regex("^the\\s+", RegexOption.IGNORE_CASE), "")
+          .replace(Regex("\\s+app$", RegexOption.IGNORE_CASE), "")
+        leadTargetName = target
+        if (target.isNotEmpty() && target.split(Regex("\\s+")).size <= 4) {
+          log("requesting open: $target")
+          if (confirmOpen(target)) {
+            val ok = control.openApp(target)
+            log("open \"$target\" -> ${if (ok) "ok" else "failed"}")
+            if (ok) {
+              openedLead = true
+              history.add("open \"$target\" -> ok")
+              if (openLead == null && taskUrl == null) { completed = true; log("done: opened $target"); return }
+            } else {
+              history.add("open \"$target\" -> failed")
+            }
+          } else {
+            log("open cancelled")
+            return
+          }
+        }
+      }
+      if (openedLead && taskUrl != null) {
+        if (leadTargetName.equals(taskUrl, ignoreCase = true)) {
+          urlSubmitted = true
+          urlDirectTried = true
+        } else {
+          val pkg = control.foregroundPackage()
+          if (pkg != null && control.handlesWebLinks(pkg)) {
+            urlDirectTried = true
+            val ok = control.openUrl(taskUrl, pkg)
+            log("open URL \"$taskUrl\" in $pkg -> ${if (ok) "ok" else "failed"}")
+            if (ok) {
+              urlSubmitted = true
+              history.add("open URL \"$taskUrl\" in $pkg -> ok")
+            }
+          }
+        }
+        if (urlSubmitted && remainderAfterUrl(effective, taskUrl).isEmpty()) {
+          completed = true
+          log("done: opened $taskUrl")
+          return
+        }
+      }
+      if (!openedLead && !urlSubmitted && taskUrl != null &&
+        Regex("^(?:visit|go to|browse|navigate to|open url)\\b", RegexOption.IGNORE_CASE)
+          .containsMatchIn(trimmed)
+      ) {
+        log("requesting open: $taskUrl")
+        if (confirmOpen(taskUrl)) {
+          urlDirectTried = true
+          val ok = control.openApp(taskUrl)
+          log("open \"$taskUrl\" -> ${if (ok) "ok" else "failed"}")
+          if (ok) {
+            urlSubmitted = true
+            if (remainderAfterUrl(effective, taskUrl).isEmpty()) { completed = true; log("done: opened $taskUrl"); return }
+            history.add("open \"$taskUrl\" -> ok")
+          } else {
+            history.add("open \"$taskUrl\" -> failed")
+          }
+        } else {
+          log("open cancelled")
+          return
+        }
+      }
+
+      // Check if remaining clause after "open <app> and tap <target>" is already solvable in 1ms!
+      if (openedLead && tapGoalTarget != null) {
+        val afterOpenStart = SystemClock.elapsedRealtimeNanos()
+        val afterEls = control.treeSnapshot()
+        val quickTap = InstantGrammar.match("tap $tapGoalTarget", afterEls, control.focusedEditable())
+        if (quickTap is InstantGrammar.InstantOp.TapElement) {
+          perf.addObserve(elapsedMs(afterOpenStart))
+          val el = quickTap.element
+          tapRisky(el)?.let { warnRiskyGo(it, history) }
+          val beforeSig = control.uiSignature()
+          val actStart = SystemClock.elapsedRealtimeNanos()
+          val ok = control.clickElement(el)
+          perf.addAction(elapsedMs(actStart))
+          if (ok) {
+            control.awaitSettled(beforeSig, minWaitMs = 45, maxWaitMs = 260)
+            if (control.uiSignature() != beforeSig || el.editable) {
+              perf.mode = "instant"
+              perf.addInstantHit()
+              InstantGrammar.recordExecuted(quickTap)
+              history.add("tap ${el.index} (${el.label}) -> ok")
+              log("\u26A1 instant chain: tap \"${el.label}\" -> ok")
+              completed = true
+              return
+            }
+          }
+        }
+      }
+
+      var eng = engine
+      if (eng == null && engineWait != null) {
+        log("model loading — waiting\u2026")
+        eng = engineWait()
+      }
+      if (eng == null) { log("model not ready yet"); return }
+      val activeEngine = eng
+      taskEngine = activeEngine
+      taskId = activeEngine.beginTask()
+      perf.mode = "vision"
+
+      var actions = 0
+      var calls = 0
+      var urlEscapeTried = false
+      var lastSig = ""
+      var repeats = 0
+      var note = ""
+      var prevUiSig: String? = null
+
+      suspend fun executeSingleAction(
+        a: DiveAction,
+        els: List<DiveElement>,
+        directTargets: List<DiveElement>,
+        focusedField: DiveElement?,
+        w: Int,
+        h: Int,
+        currentTrust: Int,
+        failedHere: MutableSet<String>,
+      ): StepOutcome {
+        val key = when (a) {
+          is DiveAction.Open -> "open:" + a.app.lowercase()
+          is DiveAction.TapText -> "tap_text:" + a.label.lowercase()
+          is DiveAction.Tap -> "tap:" + (els.firstOrNull { it.index == a.index }?.let { it.label.ifBlank { "#${a.index}" } } ?: "#${a.index}")
+          is DiveAction.TapPoint -> "tap_xy:" + (a.x.toInt() / 50) + "," + (a.y.toInt() / 50)
+          is DiveAction.Type -> "type:" + a.text
+          DiveAction.Enter -> "enter"
+          DiveAction.Home -> "home"
+          DiveAction.Back -> "back"
+          DiveAction.Recents -> "recents"
+          is DiveAction.ScrollToEdge -> if (a.toBottom) "scroll_bottom" else "scroll_top"
+          is DiveAction.Swipe -> "swipe:" + a.dir
+          else -> ""
+        }
+        if (key.isNotEmpty() && failedHere.contains(key)) {
+          perf.addSkipped()
+          history.add("$key -> skipped (already failed on this screen)")
+          log(history.last())
+          if (note.isEmpty()) {
+            note = "Note: a failed step was skipped. Try a different route: tap the numbered control badge, press enter, open \"the URL\" directly, or go back/home first."
+          }
+          return StepOutcome(false, false, false, currentTrust, null)
+        }
+
+        val actionStart = SystemClock.elapsedRealtimeNanos()
+        try {
+          return when (a) {
+            is DiveAction.Done -> {
+              completed = true
+              log("done: ${a.summary}")
+              StepOutcome(true, false, true, currentTrust, null)
+            }
+            is DiveAction.Say -> {
+              lastAnswer = a.text
+              log("say: ${a.text}")
+              history.add("say -> shown")
+              StepOutcome(true, false, false, currentTrust, null)
+            }
+            is DiveAction.Tap -> {
+              val el = els.firstOrNull { it.index == a.index }
+              tapRisky(el)?.let { warnRiskyGo(it, history) }
+              val ok = if (el != null) control.clickElement(el) else false
+              actions++
+              val shownLabel = el?.label?.takeIf { it.isNotEmpty() } ?: el?.identifier ?: ""
+              history.add("tap ${a.index} ($shownLabel) -> ${if (ok) "ok" else "failed"}")
+              if (!ok) failedHere.add(key)
+              log(history.last())
+              if (ok && el != null) {
+                InstantGrammar.recordExecuted(InstantGrammar.InstantOp.TapElement(el))
+              }
+              if (ok && el != null && !el.editable && directTargets.any { it.index == el.index }) {
+                alreadyTapped.add(normalizeLabel(el.label))
+                alreadyTapped.add(normalizeLabel(el.label.substringBefore(" \u00B7 ")))
+              }
+              if (ok && el != null && el.editable) {
+                control.awaitFocusedEditable(320)
+              }
+              var finished = false
+              if (isSendControl(el) && ok) {
+                delay(120)
+                finished = finishIfSent(true, true, control.focusedEditable()?.value)
+              }
+              val nextTrust = if (el != null && el.editable) 1 else 2
+              StepOutcome(ok, ok, finished, nextTrust, el)
+            }
+            is DiveAction.TapText -> {
+              val target = control.findElementByLabel(a.label)
+              tapRisky(target)?.let { warnRiskyGo(it, history) }
+              val ok = if (target != null) control.clickElement(target) else false
+              actions++
+              history.add("tap_text \"${a.label}\" -> ${if (ok) "ok" else "failed"}")
+              if (!ok) failedHere.add(key)
+              log(history.last())
+              if (ok && target != null) {
+                InstantGrammar.recordExecuted(InstantGrammar.InstantOp.TapElement(target))
+              }
+              if (ok && target != null && !target.editable && directTargets.any { it.label.equals(target.label, true) }) {
+                alreadyTapped.add(normalizeLabel(target.label))
+                alreadyTapped.add(normalizeLabel(target.label.substringBefore(" \u00B7 ")))
+              }
+              if (ok && target != null && target.editable) {
+                control.awaitFocusedEditable(320)
+              }
+              var finished = false
+              if (isSendControl(target) && ok) {
+                delay(120)
+                finished = finishIfSent(true, true, control.focusedEditable()?.value)
+              }
+              val nextTrust = if (target != null && target.editable) 1 else 2
+              StepOutcome(ok, ok, finished, nextTrust, target)
+            }
+            is DiveAction.TapPoint -> {
+              val near = control.elementNear(els, a.x, a.y, tol = 100)
+              tapRisky(near)?.let { warnRiskyGo(it, history) }
+              val ok = control.tap((a.x * w / 1000).toFloat(), (a.y * h / 1000).toFloat())
+              actions++
+              history.add("tap_xy ${a.x.toInt()},${a.y.toInt()} -> ${if (ok) "ok" else "failed"}")
+              if (!ok) failedHere.add(key)
+              log(history.last())
+              var finished = false
+              if (isSendControl(near) && ok) {
+                delay(120)
+                finished = finishIfSent(true, true, control.focusedEditable()?.value)
+              }
+              val nextTrust = when {
+                near == null -> currentTrust
+                near.editable -> 1
+                else -> 2
+              }
+              StepOutcome(ok, ok, finished, nextTrust, near)
+            }
+            is DiveAction.Type -> {
+              if (isBareCompose) {
+                completed = true
+                log("done: compose screen ready")
+                StepOutcome(true, false, true, currentTrust, focusedField)
+              } else {
+                val ok = control.typeText(a.text)
+                actions++
+                history.add("type \"${a.text.take(32)}\" -> ${if (ok) "ok" else "failed"}")
+                if (!ok) failedHere.add(key)
+                log(history.last())
+                if (ok) lastTyped = a.text
+                StepOutcome(ok, ok, false, 1, focusedField)
+              }
+            }
+            DiveAction.Enter -> {
+              val willCommit = commitsOnReturn(els) || (sendGoal != null && payloadMatches(sendGoal, lastTyped))
+              if (commitsOnReturn(els)) warnRiskyGo("Send with the Return key", history)
+              val ok = control.pressEnter()
+              actions++
+              history.add("enter -> ${if (ok) "ok" else "failed"}")
+              log(history.last())
+              if (ok) InstantGrammar.recordExecuted(InstantGrammar.InstantOp.PressEnter)
+              val finished = finishIfSent(willCommit, ok, control.focusedEditable()?.value)
+              if (!ok) failedHere.add(key)
+              StepOutcome(ok, ok, finished, 2, focusedField)
+            }
+            is DiveAction.Swipe -> {
+              val ok = control.swipe(a.dir, w, h)
+              actions++
+              history.add("swipe ${a.dir} -> ${if (ok) "ok" else "failed"}")
+              if (!ok) failedHere.add(key)
+              log(history.last())
+              if (ok) InstantGrammar.recordScroll(a.dir, 1.0f)
+              StepOutcome(ok, ok, false, 2, null)
+            }
+            DiveAction.Home -> {
+              val ok = control.goHome()
+              actions++
+              history.add("home -> ${if (ok) "ok" else "failed"}")
+              if (!ok) failedHere.add(key)
+              log(history.last())
+              StepOutcome(ok, ok, false, 2, null)
+            }
+            DiveAction.Back -> {
+              val ok = control.goBack()
+              actions++
+              history.add("back -> ${if (ok) "ok" else "failed"}")
+              if (!ok) failedHere.add(key)
+              log(history.last())
+              if (ok) InstantGrammar.recordExecuted(InstantGrammar.InstantOp.Back)
+              StepOutcome(ok, ok, false, 2, null)
+            }
+            DiveAction.Recents -> {
+              val ok = control.openRecents()
+              actions++
+              history.add("recents -> ${if (ok) "ok" else "failed"}")
+              if (!ok) failedHere.add(key)
+              log(history.last())
+              if (ok) InstantGrammar.recordExecuted(InstantGrammar.InstantOp.Recents)
+              StepOutcome(ok, ok, false, 2, null)
+            }
+            is DiveAction.ScrollToEdge -> {
+              val ok = control.scrollToEdge(
+                toBottom = a.toBottom,
+                sinceElapsed = taskStartElapsed,
+                shouldStop = { stopped },
+              )
+              actions++
+              val tag = if (a.toBottom) "scroll_bottom" else "scroll_top"
+              history.add("$tag -> ${if (ok) "ok" else "failed"}")
+              if (!ok) failedHere.add(key)
+              log(history.last())
+              StepOutcome(ok, ok, false, 2, null)
+            }
+            is DiveAction.Open -> {
+              log("requesting open: ${a.app}")
+              if (!confirmOpen(a.app)) {
+                history.add("open \"${a.app}\" -> cancelled by user")
+                log("open cancelled")
+                StepOutcome(false, false, false, currentTrust, null)
+              } else {
+                val ok = control.openApp(a.app)
+                actions++
+                history.add("open \"${a.app}\" -> ${if (ok) "ok" else "failed"}")
+                if (!ok) failedHere.add(key)
+                log(history.last())
+                if (ok && taskUrl != null && extractUrl(a.app) != null) {
+                  urlSubmitted = true
+                  urlDirectTried = true
+                }
+                StepOutcome(ok, ok, false, 2, null)
+              }
+            }
+            is DiveAction.Confirm -> {
+              warnRiskyGo(a.what, history)
+              StepOutcome(true, false, false, currentTrust, null)
+            }
+            is DiveAction.Wait -> {
+              history.add("wait ${a.seconds}s -> skipped (flash mode)")
+              StepOutcome(true, false, false, currentTrust, null)
+            }
+          }
+        } finally {
+          perf.addAction(elapsedMs(actionStart))
+        }
+      }
+
+      if (openedLead || urlSubmitted) {
+        carryObs = null
+      }
+
+      // Persist failed & no-op action keys across calls per UI signature so we NEVER spam repeats.
+      val failedByScreen = mutableMapOf<String, MutableSet<String>>()
+      var noProgressStreak = 0
+      var prevDistilledCtx: EngramContext? = null
+      var prevDistilledPostHash: Long = 0L
+
+      fun recordAndLinkStep(
+        ctx: EngramContext,
+        action: DiveAction,
+        target: DiveElement?,
+        targets: List<DiveElement>,
+        w: Int,
+        h: Int,
+        postHash: Long,
+      ) {
+        if (UiEngram.recordTransition(ctx, action, target, targets, w, h, postHash)) {
+          perf.addEngramWrite()
+          val prevCtx = prevDistilledCtx
+          if (prevCtx != null && prevDistilledPostHash != 0L) {
+            UiEngram.linkMacroStep(prevCtx, ctx, prevDistilledPostHash)
+          }
+          prevDistilledCtx = ctx
+          prevDistilledPostHash = postHash
+        }
+      }
+
+      while (!stopped && actions < 14 && calls < (if (hasQueuedFollowUps()) 3 else 5)) {
+        if (control.didUserInterveneSince(taskStartElapsed)) {
+          userIntervened = true
+          dismissed = true
+          return
+        }
+
+        prevUiSig?.let { control.awaitSettled(it) }
+        prevUiSig = null
+        val existingCarry = carryObs
+        val obs: ControlService.ObservedTree = if (existingCarry != null) {
+          carryObs = null
+          perf.addObserve(initialObserveMs)
+          existingCarry
+        } else {
+          val treeStart = SystemClock.elapsedRealtimeNanos()
+          val freshObs = control.observeTreeFast()
+          if (freshObs.fromSpeculativeCache) perf.addSpeculativeObsHit()
+          perf.addObserve(elapsedMs(treeStart))
+          freshObs
+        }
+        val els = obs.elements
+
+        val baseW = control.screenWidth
+        val baseH = control.screenHeight
+        val focusedField = obs.focused
+
+        if (taskUrl != null && !urlSubmitted && !urlDirectTried) {
+          val pkg = control.foregroundPackage()
+          if (pkg != null && control.handlesWebLinks(pkg)) {
+            urlDirectTried = true
+            val ok = control.openUrl(taskUrl, pkg)
+            actions++
+            history.add("open URL \"$taskUrl\" in $pkg -> ${if (ok) "ok" else "failed"} (fast path)")
+            log(history.last())
+            if (ok) {
+              urlSubmitted = true
+              continue
+            }
+          }
+        }
+
+        val where = try { control.foregroundLabel() } catch (_: Exception) { "unknown" }
+        val pkg = control.foregroundPackage().orEmpty()
+        val isBrowser = pkg.isNotEmpty() && control.handlesWebLinks(pkg)
+        val directTargets = visibleInstructionTargets(effective, els, alreadyTapped)
+        val batchBeforeSig = control.uiSignature()
+        val failedHere = failedByScreen.getOrPut(batchBeforeSig) { mutableSetOf() }
+
+        val routeStartNs = SystemClock.elapsedRealtimeNanos()
+        val decision = UiEngram.route(
+          pkg = pkg,
+          elements = els,
+          focusedField = focusedField,
+          directTargets = directTargets,
+          screenW = baseW,
+          screenH = baseH,
+          prevActions = history,
+          instruction = effective,
+          isWebBrowser = isBrowser,
+          precomputedScreenHash = obs.precomputedScreenHash ?: 0L,
+        )
+        perf.addEngramRouteUs((SystemClock.elapsedRealtimeNanos() - routeStartNs) / 1_000.0)
+
+        // ---------------- LANE A: UI-ENGRAM REFLEX + MULTI-STEP MACRO-CHAIN BURST (0 GPU) ----------------
+        if (decision.lane == EngramLane.REFLEX &&
+          decision.action != null &&
+          repeats == 0 &&
+          note.isEmpty()
+        ) {
+          var curDecision: EngramDecision? = decision
+          var curEls = els
+          var curFocused = focusedField
+          var curDirect = directTargets
+          var stepBeforeSig = batchBeforeSig
+          var macroBurstCount = 0
+          var anyReflexAdvanced = false
+
+          while (curDecision != null &&
+            curDecision.action != null &&
+            macroBurstCount < 3 &&
+            !stopped &&
+            actions < 14
+          ) {
+            if (control.didUserInterveneSince(taskStartElapsed)) {
+              userIntervened = true
+              dismissed = true
+              return
+            }
+            val activeDec = curDecision
+            val activeAct = activeDec.action ?: break
+            val pct = (activeDec.gate * 100).toInt()
+            if (macroBurstCount == 0) {
+              log("\u26A1 engram reflex (${pct}%): ${activeDec.priorHint}")
+            } else {
+              log("\u26A1 engram macro #${macroBurstCount + 1} (${pct}%): ${activeDec.priorHint}")
+            }
+            val stepFailedSet = failedByScreen.getOrPut(stepBeforeSig) { mutableSetOf() }
+            val outcome = executeSingleAction(
+              a = activeAct,
+              els = curEls,
+              directTargets = curDirect,
+              focusedField = curFocused,
+              w = baseW,
+              h = baseH,
+              currentTrust = 0,
+              failedHere = stepFailedSet,
+            )
+            val tappedTarget = outcome.resolvedElement ?: activeDec.targetElement
+            if (outcome.finishedTask) {
+              perf.addEngramReflex()
+              if (macroBurstCount > 0) perf.addMacroReflexHit()
+              perf.mode = if (calls == 0) "engram" else "hybrid"
+              val postHash = UiEngram.canonicalScreenHash(
+                control.foregroundPackage().orEmpty(),
+                control.treeSnapshot(),
+                baseW,
+                baseH,
+              )
+              recordAndLinkStep(activeDec.context, activeAct, tappedTarget, curDirect, baseW, baseH, postHash)
+              return
+            }
+            if (!outcome.ok) {
+              UiEngram.recordFailure(activeDec.matchedFingerprint, activeDec.matchedOrder)
+              break
+            }
+            control.awaitSettled(stepBeforeSig, minWaitMs = 45, maxWaitMs = 260)
+            val afterSig = control.uiSignature()
+            if (afterSig == stepBeforeSig) {
+              UiEngram.recordFailure(activeDec.matchedFingerprint, activeDec.matchedOrder)
+              break
+            }
+            anyReflexAdvanced = true
+            perf.addEngramReflex()
+            if (macroBurstCount > 0) perf.addMacroReflexHit()
+            perf.mode = if (calls == 0) "engram" else "hybrid"
+            val postTreeStart = SystemClock.elapsedRealtimeNanos()
+            val postEls = control.treeSnapshot()
+            perf.addObserve(elapsedMs(postTreeStart))
+            val postPkg = control.foregroundPackage().orEmpty()
+            val postHash = UiEngram.canonicalScreenHash(postPkg, postEls, baseW, baseH)
+            recordAndLinkStep(activeDec.context, activeAct, tappedTarget, curDirect, baseW, baseH, postHash)
+
+            // Freefall Fast Decider "done?": skip redundant 1.5s VLM confirmation after terminal tap or bare compose!
+            if (isBareCompose || matchesTapGoal(tapGoalTarget, tappedTarget)) {
+              completed = true
+              log("done: tapped \"${tappedTarget?.label ?: tapGoalTarget ?: "compose"}\"")
+              return
+            }
+
+            macroBurstCount += 1
+            if (macroBurstCount >= 3 || stopped) break
+            val postFocused = control.focusedEditable()
+            val postDirect = visibleInstructionTargets(effective, postEls, alreadyTapped)
+            val postBrowser = postPkg.isNotEmpty() && control.handlesWebLinks(postPkg)
+            val macroRouteStartNs = SystemClock.elapsedRealtimeNanos()
+            val nextMacro = UiEngram.followMacroStep(
+              expectedPostHash = activeDec.expectedPostHash,
+              macroNextFp = activeDec.macroNextFp,
+              macroNextOrder = activeDec.macroNextOrder,
+              pkg = postPkg,
+              elements = postEls,
+              focusedField = postFocused,
+              directTargets = postDirect,
+              screenW = baseW,
+              screenH = baseH,
+              prevActions = history,
+              instruction = effective,
+              isWebBrowser = postBrowser,
+              precomputedScreenHash = postHash,
+            )
+            perf.addEngramRouteUs((SystemClock.elapsedRealtimeNanos() - macroRouteStartNs) / 1_000.0)
+            if (nextMacro != null) {
+              curDecision = nextMacro
+              curEls = postEls
+              curFocused = postFocused
+              curDirect = postDirect
+              stepBeforeSig = afterSig
+            } else {
+              // Carry already-observed postEls into the next outer loop iteration (0 redundant tree walk!)
+              carryObs = ControlService.ObservedTree(
+                elements = postEls,
+                focused = postFocused,
+                precomputedScreenHash = postHash,
+                fromSpeculativeCache = false,
+              )
+              curDecision = null
+            }
+          }
+
+          if (anyReflexAdvanced) {
+            continue
+          }
+          log("engram reflex stalled \u2014 escalating to vision")
+        }
+
+        // ---------------- LANE B: UI-ENGRAM + TEXT-ONLY GEMMA (No Vision ViT) ----------------
+        if (decision.lane == EngramLane.TEXT_LLM &&
+          repeats == 0 &&
+          note.isEmpty() &&
+          calls < 12 &&
+          actions < 25
+        ) {
+          val textNote = note
+          note = ""
+          val textUser = buildUserPrompt(
+            effective = effective,
+            where = where,
+            directTargets = directTargets,
+            alreadyTapped = alreadyTapped,
+            note = textNote,
+            history = history,
+            focusedField = focusedField,
+            sendGoal = sendGoal,
+            hasScreenshot = false,
+            engramHint = decision.priorHint,
+            engramGate = decision.gate,
+            elements = decision.prunedElements.ifEmpty { els },
+            w = baseW,
+            h = baseH,
+            textLane = true,
+          )
+          calls++
+          perf.mode = "hybrid"
+          log("\u2026asking model [text-lane ${(decision.gate * 100).toInt()}%] (call $calls)")
+
+          val textParsed = mutableListOf<DiveAction>()
+          var trust = 0
+          var mutatedUi = false
+          var firstAction: DiveAction? = null
+          var firstTarget: DiveElement? = null
+
+          val textReplyOk = try {
+            activeEngine.streamTurn(SYSTEM_TEXT_LANE, textUser, image = null, maxTokens = 48) { rawLine ->
+              val pStart = SystemClock.elapsedRealtimeNanos()
+              val act = ActionParser.parseLine(rawLine)
+              perf.addParse(elapsedMs(pStart))
+              if (act == null) return@streamTurn true
+              textParsed.add(act)
+              if (stopped || actions >= 25 || control.didUserInterveneSince(taskStartElapsed)) {
+                return@streamTurn false
+              }
+              // Fast Decider "stale?": abort remaining streamed lines if screen jumped mid-batch.
+              if (trust > 0 && act !is DiveAction.Type && act !== DiveAction.Enter &&
+                control.uiSignature() != batchBeforeSig
+              ) {
+                perf.addSkipped()
+                history.add("dropped (screen changed mid-stream) \u2014 re-looking")
+                log(history.last())
+                return@streamTurn false
+              }
+              if (!permits(trust, act)) {
+                perf.addSkipped()
+                history.add("dropped (screen may have changed) \u2014 re-looking")
+                log(history.last())
+                return@streamTurn false
+              }
+              val out = executeSingleAction(
+                a = act,
+                els = els,
+                directTargets = directTargets,
+                focusedField = focusedField,
+                w = baseW,
+                h = baseH,
+                currentTrust = trust,
+                failedHere = failedHere,
+              )
+              if (out.ok && firstAction == null && act !is DiveAction.Confirm && act !is DiveAction.Say) {
+                firstAction = act
+                firstTarget = out.resolvedElement
+              }
+              mutatedUi = mutatedUi || out.mutatedUi
+              trust = out.nextTrust
+              !out.finishedTask && !stopped && actions < 25
+            }
+            true
+          } catch (e: Exception) {
+            perf.addModelError()
+            log("text-lane error: ${e.message}")
+            false
+          }
+
+          if (control.didUserInterveneSince(taskStartElapsed)) {
+            userIntervened = true
+            dismissed = true
+            return
+          }
+
+          if (completed) {
+            val fa = firstAction
+            if (fa != null) {
+              val postHash = UiEngram.canonicalScreenHash(
+                control.foregroundPackage().orEmpty(),
+                control.treeSnapshot(),
+                baseW,
+                baseH,
+              )
+              recordAndLinkStep(decision.context, fa, firstTarget, directTargets, baseW, baseH, postHash)
+            }
+            return
+          }
+
+          if (textReplyOk && mutatedUi) {
+            control.awaitSettled(batchBeforeSig)
+            if (control.uiSignature() != batchBeforeSig) {
+              val fa = firstAction
+              if (fa != null) {
+                val postHash = UiEngram.canonicalScreenHash(
+                  control.foregroundPackage().orEmpty(),
+                  control.treeSnapshot(),
+                  baseW,
+                  baseH,
+                )
+                recordAndLinkStep(decision.context, fa, firstTarget, directTargets, baseW, baseH, postHash)
+              }
+              if (isBareCompose || matchesTapGoal(tapGoalTarget, firstTarget)) {
+                completed = true
+                log("done: tapped \"${firstTarget?.label ?: tapGoalTarget ?: "compose"}\"")
+                return
+              }
+              continue
+            }
+          }
+          UiEngram.recordFailure(decision.matchedFingerprint, decision.matchedOrder)
+          if (stopped || calls >= 12 || actions >= 25) break
+          log("text-lane made no UI progress \u2014 escalating to vision")
+        }
+
+        // ---------------- LANE C: 720p SET-OF-MARK VISION VLM + WRITE-BACK ----------------
+        val shotStart = SystemClock.elapsedRealtimeNanos()
+        val shot = control.captureAnnotated(els)
+        perf.addObserve(elapsedMs(shotStart))
+        // Keep `els` and `tap_xy` in native screen space (`baseW x baseH`) while `shot` is 720p!
+        val w = baseW
+        val h = baseH
+
+        val curNote = note
+        note = ""
+        val user = buildUserPrompt(
+          effective = effective,
+          where = where,
+          directTargets = directTargets,
+          alreadyTapped = alreadyTapped,
+          note = curNote,
+          history = history,
+          focusedField = focusedField,
+          sendGoal = sendGoal,
+          hasScreenshot = shot != null,
+          engramHint = decision.priorHint,
+          engramGate = decision.gate,
+          elements = els,
+          w = w,
+          h = h,
+          textLane = false,
+        )
+        Log.d(TAG, "user: " + user.replace('\n', ' ').take(240))
+        calls++
+        log("\u2026asking model [vision stream] (call $calls)")
+
+        val parsed = mutableListOf<DiveAction>()
+        var trust = 0
+        var mutatedUi = false
+        var firstAction: DiveAction? = null
+        var firstTarget: DiveElement? = null
+
+        val reply = try {
+          activeEngine.streamTurn(SYSTEM, user, shot) { rawLine ->
+            val parseStart = SystemClock.elapsedRealtimeNanos()
+            val a = ActionParser.parseLine(rawLine)
+            perf.addParse(elapsedMs(parseStart))
+            if (a == null) return@streamTurn true
+            parsed.add(a)
+            if (stopped || actions >= 25 || control.didUserInterveneSince(taskStartElapsed)) {
+              return@streamTurn false
+            }
+            if (trust > 0 && a !is DiveAction.Type && a !== DiveAction.Enter &&
+              control.uiSignature() != batchBeforeSig
+            ) {
+              perf.addSkipped()
+              history.add("dropped (screen changed mid-stream) \u2014 re-looking")
+              log(history.last())
+              return@streamTurn false
+            }
+            if (!permits(trust, a)) {
+              perf.addSkipped()
+              history.add("dropped (screen may have changed) \u2014 re-looking")
+              log(history.last())
+              return@streamTurn false
+            }
+            val out = executeSingleAction(
+              a = a,
+              els = els,
+              directTargets = directTargets,
+              focusedField = focusedField,
+              w = w,
+              h = h,
+              currentTrust = trust,
+              failedHere = failedHere,
+            )
+            if (out.ok && firstAction == null && a !is DiveAction.Confirm && a !is DiveAction.Say) {
+              firstAction = a
+              firstTarget = out.resolvedElement
+            }
+            mutatedUi = mutatedUi || out.mutatedUi
+            trust = out.nextTrust
+            !out.finishedTask && !stopped && actions < 25
+          }
+        } catch (e: Exception) {
+          perf.addModelError()
+          log("model error: ${e.message}")
+          return
+        }
+
+        if (control.didUserInterveneSince(taskStartElapsed)) {
+          userIntervened = true
+          dismissed = true
+          return
+        }
+
+        Log.d(TAG, "reply: " + reply.replace('\n', ' ').take(300))
+        if (completed) {
+          val fa = firstAction
+          if (fa != null) {
+            val postHash = UiEngram.canonicalScreenHash(
+              control.foregroundPackage().orEmpty(),
+              control.treeSnapshot(),
+              w,
+              h,
+            )
+            recordAndLinkStep(decision.context, fa, firstTarget, directTargets, w, h, postHash)
+          }
+          return
+        }
+
+        val sig = parsed.joinToString("|") { it.toString() }
+        repeats = if (sig == lastSig) repeats + 1 else 0
+        lastSig = sig
+        if (parsed.isEmpty()) {
+          perf.addNoAction()
+          log("no actions parsed; stopping. reply was: " + reply.take(300))
+          return
+        }
+
+        if (mutatedUi) {
+          control.awaitSettled(batchBeforeSig)
+          if (control.uiSignature() != batchBeforeSig) {
+            noProgressStreak = 0
+            val fa = firstAction
+            if (fa != null) {
+              val postHash = UiEngram.canonicalScreenHash(
+                control.foregroundPackage().orEmpty(),
+                control.treeSnapshot(),
+                w,
+                h,
+              )
+              recordAndLinkStep(decision.context, fa, firstTarget, directTargets, w, h, postHash)
+            }
+            if (isBareCompose || matchesTapGoal(tapGoalTarget, firstTarget)) {
+              completed = true
+              log("done: tapped \"${firstTarget?.label ?: tapGoalTarget ?: "compose"}\"")
+              return
+            }
+          } else {
+            // Actions ran but UI did not change at all -> block these exact actions on this screen!
+            noProgressStreak++
+            for (a in parsed) {
+              val deadKey = when (a) {
+                is DiveAction.Open -> "open:" + a.app.lowercase()
+                is DiveAction.TapText -> "tap_text:" + a.label.lowercase()
+                is DiveAction.Tap -> "tap:" + (els.firstOrNull { it.index == a.index }?.let { it.label.ifBlank { "#${a.index}" } } ?: "#${a.index}")
+                is DiveAction.TapPoint -> "tap_xy:" + (a.x.toInt() / 50) + "," + (a.y.toInt() / 50)
+                is DiveAction.Type -> "type:" + a.text
+                DiveAction.Enter -> "enter"
+                else -> ""
+              }
+              if (deadKey.isNotEmpty()) failedHere.add(deadKey)
+            }
+          }
+        } else {
+          noProgressStreak++
+        }
+
+        if (repeats >= 1 || noProgressStreak >= 2) {
+          perf.addStuck()
+          val url = if (!urlEscapeTried) extractUrl(effective) else null
+          if (url != null) {
+            urlEscapeTried = true
+            val ok = control.openApp(url)
+            actions++
+            history.add("open \"$url\" -> ${if (ok) "ok" else "failed"} (stuck escape)")
+            log(history.last())
+            if (ok) {
+              urlSubmitted = true
+              urlDirectTried = true
+              noProgressStreak = 0
+              continue
+            }
+          }
+          log("step missed (no UI progress after $calls call(s)) \u2014 stopping cleanly")
+          return
+        }
+      }
+      log("loop ended (actions=$actions calls=$calls)")
+    } finally {
+      PerfAnalytics.finish(
+        perf,
+        completed,
+        when {
+          userIntervened -> "user_takeover"
+          dismissed -> "dismissed"
+          completed -> "completed"
+          else -> "incomplete"
+        },
+      )
+      withContext(NonCancellable) {
+        val id = taskId
+        if (id != null) taskEngine?.endTask(id)
+      }
+      if (dismissed) TaskMemory.clear() else TaskMemory.end(effective, history, completed)
+    }
+    }
+    runInternal()
+    return TaskRunResult(completed = completed, dismissed = dismissed, userIntervened = userIntervened)
+  }
+
+  private fun extractUrl(text: String): String? {
+    val m = Regex(
+      "(?<![A-Za-z0-9_@.-])(https?://[^\\s\']+|www\\.[^\\s\']+|[a-z0-9-]+(\\.[a-z0-9-]+)+(/[^\\s\']*)?)",
+      RegexOption.IGNORE_CASE
+    ).find(text) ?: return null
+    val hit = m.value.trimEnd('.', ',', '!', '?', '"', '\'')
+    if (hit.startsWith("com.", ignoreCase = true)) return null
+    return hit
+  }
+
+  private fun remainderAfterUrl(text: String, url: String): String {
+    val idx = text.indexOf(url, ignoreCase = true)
+    if (idx < 0) return ""
+    var rest = text.substring(idx + url.length).trim()
+    rest = rest.trimStart('.', '!', '?', ',', ';', ':').trim()
+    rest = rest.replace(Regex("^(?:and|then)\\s+", RegexOption.IGNORE_CASE), "").trim()
+    return rest.trimEnd('.', '!', '?').trim()
+  }
+
+  private fun elapsedMs(startNs: Long): Double =
+    (SystemClock.elapsedRealtimeNanos() - startNs) / 1_000_000.0
+
+  private fun visibleInstructionTargets(
+    instruction: String,
+    els: List<DiveElement>,
+    alreadyTapped: Set<String>,
+  ): List<DiveElement> {
+    val hay = " " + instruction.lowercase().replace(Regex("\\s+"), " ").trim() + " "
+    val appLabel = try { control.foregroundLabel().lowercase().trim() } catch (_: Exception) { "" }
+    return els.filter { el ->
+      if (el.editable) return@filter false
+      val candidates = listOf(
+        el.label,
+        el.label.substringBefore(" \u00B7 "),
+      ).map {
+        it.lowercase().replace(Regex("\\s+"), " ").trim()
+          .replace(Regex("\\s*\\([^)]*\\)$"), "").trim()
+      }.distinct()
+      candidates.any { base ->
+        base.length >= 2 && base != appLabel && base.split(" ").size <= 6 &&
+          base !in alreadyTapped &&
+          Regex("(?<![a-z0-9])" + Regex.escape(base) + "(?![a-z0-9])").containsMatchIn(hay)
+      }
+    }
+  }
+
+  companion object {
+    enum class LocalCmd { None, Stop, Home, Back, Recents, ScrollDown, ScrollUp, ScrollToBottom, ScrollToTop }
+    private val filler = setOf("please", "ok", "okay", "now", "just", "um", "uh")
+
+    fun localCommand(utterance: String): LocalCmd {
+      val words = mutableListOf<String>()
+      for (w in utterance.lowercase().replace("'", "").split(Regex("[^a-z0-9]+"))) {
+        if (w.isEmpty() || w in filler || w == words.lastOrNull()) continue
+        words.add(w)
+      }
+      return when (words.joinToString(" ")) {
+        "stop", "stop it", "cancel", "cancel it", "cancel that", "never mind", "nevermind", "ruko", "bas" -> LocalCmd.Stop
+        "home", "home button", "go home", "home screen" -> LocalCmd.Home
+        "back", "back button", "go back", "wapas", "peeche" -> LocalCmd.Back
+        "recents", "recents button", "recent apps", "open recents", "show recents", "app switcher" -> LocalCmd.Recents
+        "scroll down" -> LocalCmd.ScrollDown
+        "scroll up" -> LocalCmd.ScrollUp
+        "scroll to bottom", "scroll to the bottom", "go to bottom" -> LocalCmd.ScrollToBottom
+        "scroll to top", "scroll to the top", "go to top" -> LocalCmd.ScrollToTop
+        else -> LocalCmd.None
+      }
+    }
+  }
+}
+
+object TaskMemory {
+  private const val WINDOW_MS = 5_000
+  internal var clockMs: () -> Long = { System.currentTimeMillis() }
+  private val correctionStart = Regex(
+    "^(?:no|not|nope|wrong|actually|instead|i meant|try again|undo|nahi|nahin|galat|mat karo)\\b",
+    RegexOption.IGNORE_CASE,
+  )
+  private val correctionTail = Regex("\\b(?:instead|i meant|try again)\\b", RegexOption.IGNORE_CASE)
+  @Volatile private var lastInstruction: String? = null
+  @Volatile private var lastHistory: List<String> = emptyList()
+  @Volatile private var lastEndedAt: Long = 0
+  @Volatile private var lastSucceeded: Boolean = false
+
+  fun isCorrection(raw: String): Boolean {
+    val t = raw.trim()
+    return correctionStart.containsMatchIn(t) || correctionTail.containsMatchIn(t)
+  }
+
+  /**
+   * Only merge with a previous instruction when the user EXPLICITLY issues a correction
+   * ("no...", "instead...", "actually..."). Never merge a failed command into an ordinary
+   * next chained step — that previously caused repeated misfires.
+   */
+  fun take(instruction: String): Pair<String, List<String>> {
+    val prev = lastInstruction
+    if (prev == null || clockMs() - lastEndedAt > WINDOW_MS) {
+      return instruction to emptyList()
+    }
+    if (prev.trim().equals(instruction.trim(), ignoreCase = true)) {
+      return instruction to emptyList()
+    }
+    if (!isCorrection(instruction)) {
+      return instruction to emptyList()
+    }
+    return "$prev\n$instruction" to lastHistory.takeLast(8)
+  }
+
+  fun end(instruction: String, history: List<String>, succeeded: Boolean) {
+    lastInstruction = instruction
+    lastHistory = history.toList()
+    lastEndedAt = clockMs()
+    lastSucceeded = succeeded
+  }
+
+  fun clear() {
+    lastInstruction = null
+    lastHistory = emptyList()
+    lastEndedAt = 0
+    lastSucceeded = false
+  }
+}

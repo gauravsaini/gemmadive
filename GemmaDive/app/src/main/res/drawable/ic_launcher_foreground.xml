@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+  xmlns:aapt="http://schemas.android.com/aapt"
+  android:width="108dp"
+  android:height="108dp"
+  android:viewportWidth="108"
+  android:viewportHeight="108">
+
+  <group
+    android:name="arrow_group"
+    android:pivotX="54"
+    android:pivotY="54">
+
+    <!-- Soft ambient drop-glow under cursor -->
+    <path
+      android:fillAlpha="0.28"
+      android:fillColor="#4285F4"
+      android:pathData="M36,31 L79,57 L54,60 L41,81 Z" />
+
+    <!-- Main sleek cursor arrow with Google-inspired color gradient & crisp white border -->
+    <path
+      android:name="cursor_body"
+      android:pathData="M35,28 L78,55 L53,58 L40,79 Z"
+      android:strokeColor="#FFFFFF"
+      android:strokeLineJoin="round"
+      android:strokeWidth="3.2">
+      <aapt:attr name="android:fillColor">
+        <gradient
+          android:endX="78"
+          android:endY="66"
+          android:startX="35"
+          android:startY="30"
+          android:type="linear">
+          <item android:color="#4285F4" android:offset="0.0" />
+          <item android:color="#34A853" android:offset="0.36" />
+          <item android:color="#FBBC05" android:offset="0.70" />
+          <item android:color="#EA4335" android:offset="1.0" />
+        </gradient>
+      </aapt:attr>
+    </path>
+
+    <!-- Subtle upper-facet sheen for crisp depth -->
+    <path
+      android:fillAlpha="0.18"
+      android:fillColor="#FFFFFF"
+      android:pathData="M36.6,30.2 L75.2,54.4 L53,56.8 Z" />
+  </group>
+</vector>

@@ -1,0 +1,9 @@
+.DS_Store
+*.log
+*.tgz
+*.zst
+/tmp/
+*.apk
+/work/litertlm-src/
+__pycache__/
+*.pyc
