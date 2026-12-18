@@ -101,8 +101,16 @@ class DailyActionsAndPriorityTest {
       )
     }
 
-    // Real app names still score >= 60 cleanly
-    assertEquals(100, ControlService.scoreLauncherAppMatch("WhatsApp", "WhatsApp", "com.whatsapp"))
+    // Real app names still score >= 60 cleanly; exact label + package-segment affinity breaks duplicate-label ties generically
+    assertTrue(ControlService.scoreLauncherAppMatch("WhatsApp", "WhatsApp", "com.whatsapp") >= 100)
+    assertTrue(
+      ControlService.scoreLauncherAppMatch("Settings", "Settings", "com.android.settings") >
+        ControlService.scoreLauncherAppMatch("Settings", "Settings", "com.google.android.cellbroadcastreceiver"),
+    )
+    assertTrue(
+      ControlService.scoreLauncherAppMatch("Camera", "Camera", "com.vendor.camera") >
+        ControlService.scoreLauncherAppMatch("Camera", "Camera", "com.vendor.helper"),
+    )
     assertTrue(ControlService.scoreLauncherAppMatch("Messages", "Samsung Messages", "com.samsung.android.messaging") >= 60)
     assertTrue(ControlService.scoreLauncherAppMatch("Samsung Messages", "Samsung Messages", "com.samsung.android.messaging") >= 60)
     assertTrue(ControlService.scoreLauncherAppMatch("Chrome", "Google Chrome", "com.android.chrome") >= 60)
@@ -325,5 +333,45 @@ class DailyActionsAndPriorityTest {
     assertFalse(UiEngram.recordTransition(ctx, DiveAction.Copy(null, Scratchpad.CopyPattern.OTP), null, emptyList(), 1440, 3120, 777L))
     assertFalse(UiEngram.recordTransition(ctx, DiveAction.Paste(1), calculatorScreen[0], emptyList(), 1440, 3120, 777L))
     assertFalse(UiEngram.recordTransition(ctx, DiveAction.ReplaceText(1, "482913"), calculatorScreen[0], emptyList(), 1440, 3120, 777L))
+  }
+
+  @Test
+  fun v111_hinglishOpenKaroAndNamedChatMessagesIntentResolveDeterministically() {
+    val isKnownApp: (String) -> Boolean = { q ->
+      ControlService.scoreLauncherAppMatch(q, "WhatsApp", "com.whatsapp") >= 60 ||
+        ControlService.scoreLauncherAppMatch(q, "Chrome", "com.android.chrome") >= 60
+    }
+
+    // "WhatsApp open Karo" on Home Launcher -> 1ms OpenAppDirect("WhatsApp") instead of 6s Vision!
+    val openKaro = InstantGrammar.match(
+      utterance = "WhatsApp open Karo",
+      elements = emptyList(),
+      focusedField = null,
+      isOnHomeLauncher = true,
+      foregroundAppLabel = "One UI Home",
+      isLauncherApp = isKnownApp,
+    )
+    assertEquals(InstantGrammar.InstantOp.OpenAppDirect("WhatsApp"), openKaro)
+
+    // "open Bapu Zimidar messages" and "go to messages from Bapu Zimidar" extract "Bapu Zimidar" as explicit chat target
+    val parsedSuffix = InAppTabResolver.parseInAppIntent("open Bapu Zimidar messages")
+    assertTrue(parsedSuffix != null && parsedSuffix.isExplicitChatTarget)
+    assertEquals("Bapu Zimidar", parsedSuffix?.targetQuery)
+
+    val parsedFrom = InAppTabResolver.parseInAppIntent("go to messages from Bapu Zimidar")
+    assertTrue(parsedFrom != null && parsedFrom.isExplicitChatTarget)
+    assertEquals("Bapu Zimidar", parsedFrom?.targetQuery)
+
+    // When visible on WhatsApp Chats screen, "open Bapu Zimidar messages" taps row #3 directly in 1ms!
+    val tapDirect = InstantGrammar.match(
+      utterance = "open Bapu Zimidar messages",
+      elements = whatsappChatsScreen,
+      focusedField = null,
+      isOnHomeLauncher = false,
+      foregroundAppLabel = "WhatsApp",
+      isLauncherApp = isKnownApp,
+    )
+    assertTrue(tapDirect is InstantGrammar.InstantOp.TapElement)
+    assertEquals(3, (tapDirect as InstantGrammar.InstantOp.TapElement).element.index)
   }
 }

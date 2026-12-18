@@ -1634,8 +1634,15 @@ class ControlService : AccessibilityService() {
       emptyList()
     }
 
-    // 1. Exact installed app label match wins before generic Settings page keywords (e.g. SoundCloud).
-    val exactApp = apps.firstOrNull { scoreLauncherAppMatch(q, it.label, it.pkg) >= 100 }
+    // 1. Highest-scoring exact launcher label match (with generic package-segment affinity tie-breaker)
+    //    wins before generic Android Settings deep-link keywords (e.g. SoundCloud vs Sound Settings).
+    val exactApp = apps
+      .map { app -> app to scoreLauncherAppMatch(q, app.label, app.pkg) }
+      .filter { it.second >= 100 }
+      .maxByOrNull { (app, score) ->
+        val recency = recentPkgs.indexOf(app.pkg).let { if (it < 0) 0 else (recentPkgs.size - it) * 2 }
+        score + recency
+      }?.first
     if (exactApp != null && launchResolvedApp(exactApp)) return true
 
     // 2. Word-aligned Android Settings deep-link pages ("wifi settings", "bluetooth", "battery").
@@ -2034,7 +2041,16 @@ class ControlService : AccessibilityService() {
       val q = cleanAppQuery(query).lowercase()
       val l = appLabel.trim().lowercase().replace(Regex("\\s+"), " ")
       if (q.length < 2 || l.isEmpty()) return 0
-      if (l == q) return 100
+      if (l == q) {
+        val compact = q.replace(" ", "")
+        val segs = appPkg.lowercase().split('.')
+        val pkgAffinity = when {
+          segs.any { it == compact || it == compact.removeSuffix("s") } -> 10
+          compact.length >= 4 && segs.any { it.contains(compact) } -> 4
+          else -> 0
+        }
+        return 100 + pkgAffinity
+      }
 
       val lWords = l.split(' ').filter { it.isNotEmpty() }
       val qWords = q.split(' ').filter { it.isNotEmpty() }

@@ -657,6 +657,49 @@ class AgentLoop(
           inAppOffscreenHint = "Note: \"$target\" is an in-app item/chat inside $initialFgLabel and is not visible yet. Switch to the Chats/Messages tab if currently on Calls/Updates, or emit search \"$target\" (or tap Search and type \"$target\"), then tap the matching result before emitting done."
         }
       }
+
+      // Fast 0-GPU in-app contact/chat auto-search when off-screen inside an app with a Search bar/icon.
+      if (!openedLead && !initialOnHome && taskUrl == null && !hasConnector) {
+        val parsedInApp = InAppTabResolver.parseInAppIntent(effective)
+        val searchTarget = parsedInApp?.targetQuery?.takeIf {
+          it.length >= 2 && it.split(Regex("\\s+")).size <= 4 &&
+            (parsedInApp.isExplicitChatTarget || !control.isKnownLauncherApp(it))
+        }
+        val hasSearchUi = ControlService.findBestSearchControl(initialEls) != null
+        if (searchTarget != null && hasSearchUi) {
+          val beforeSearchSig = control.uiSignature()
+          val actStart = SystemClock.elapsedRealtimeNanos()
+          val searched = control.executeCompoundSearch(searchTarget, initialEls, initialFocused)
+          perf.addAction(elapsedMs(actStart))
+          if (searched) {
+            history.add("search \"$searchTarget\" -> ok (in-app auto-search)")
+            log("\u26A1 instant auto-search: \"$searchTarget\" -> ok")
+            control.awaitSettled(beforeSearchSig, minWaitMs = 90, maxWaitMs = 420)
+            val afterSearchObs = control.observeTreeFast()
+            carryObs = afterSearchObs
+            val hit = InAppTabResolver.findBestInAppControl(
+              targetQuery = searchTarget,
+              elements = afterSearchObs.elements.filter { !it.editable },
+              foregroundAppLabel = initialFgLabel,
+            )
+            if (hit != null && hit.first.actionable) {
+              val el = hit.first
+              val beforeTapSig = control.uiSignature()
+              val tapStart = SystemClock.elapsedRealtimeNanos()
+              val tapped = control.clickElement(el)
+              perf.addAction(elapsedMs(tapStart))
+              if (tapped) {
+                perf.mode = "instant"
+                perf.addInstantHit()
+                control.awaitSettled(beforeTapSig, minWaitMs = 45, maxWaitMs = 260)
+                log("\u26A1 instant auto-search: tap \"${el.label}\" -> ok")
+                completed = true
+                return
+              }
+            }
+          }
+        }
+      }
       if (openedLead && taskUrl != null) {
         if (leadTargetName.equals(taskUrl, ignoreCase = true)) {
           urlSubmitted = true

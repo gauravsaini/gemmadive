@@ -225,12 +225,16 @@ object InAppTabResolver {
     "^(?:open|show|go\\s+to|tap|click|kholo|khol|dikhao)\\s+(?:(?:a|the)\\s+)?(?:chat|conversation|thread|dm|messages?)\\s+(?:with|from|of|for)\\s+(.+)$",
     RegexOption.IGNORE_CASE,
   )
+  private val openNamedChatSuffixRegex = Regex(
+    "^(?:open|show|go\\s+to|tap|click|kholo|khol|dikhao)\\s+(.+?)\\s+(?:chat|chats|conversation|thread|dm|dms|message|messages)$",
+    RegexOption.IGNORE_CASE,
+  )
   private val openInAppPrefixRegex = Regex(
     "^(?:open|kholo|khol)\\s+(.+)$",
     RegexOption.IGNORE_CASE,
   )
   private val openInAppSuffixRegex = Regex(
-    "^(.+?)\\s+(?:kholo|khol|khol\\s+do)$",
+    "^(.+?)\\s+(?:kholo|khol|khol\\s+do|open\\s+karo|open\\s+kar\\s+do|open\\s+kr|launch\\s+karo|chalu\\s+karo)$",
     RegexOption.IGNORE_CASE,
   )
 
@@ -290,6 +294,20 @@ object InAppTabResolver {
     openChatWithRegex.matchEntire(clean)?.let { m ->
       val target = stripUiFiller(m.groupValues[1])
       if (target.isNotEmpty()) {
+        return ParsedIntent(
+          targetQuery = target,
+          isViewHereVerb = true,
+          isExplicitChatTarget = true,
+          explicitlyMentionsApp = false,
+        )
+      }
+    }
+
+    openNamedChatSuffixRegex.matchEntire(clean)?.let { m ->
+      val rawTarget = m.groupValues[1].trim()
+      val target = stripUiFiller(rawTarget)
+      val isGenericModifier = target.lowercase() in setOf("my", "new", "unread", "all", "direct", "text", "sms", "google", "samsung", "the", "a")
+      if (target.isNotEmpty() && !isGenericModifier && !mentionsApp) {
         return ParsedIntent(
           targetQuery = target,
           isViewHereVerb = true,
@@ -476,7 +494,7 @@ object InAppTabResolver {
       .replace(Regex("^(?:the|a|an|my|mere|apna)\\s+", RegexOption.IGNORE_CASE), "")
       .trim()
     val trailing = Regex(
-      "\\s+(?:tab|section|screen|page|button|btn|icon|option|menu|item|row|chat|conversation|app|application)$",
+      "\\s+(?:tab|section|screen|page|button|btn|icon|option|menu|item|row|chat|chats|conversation|message|messages|dm|dms|app|application)$",
       RegexOption.IGNORE_CASE,
     )
     var prev = -1
