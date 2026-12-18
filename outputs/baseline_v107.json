@@ -1,27 +1,27 @@
 {
-  "captured_at": "2026-12-18T20:15:51+1100",
-  "tasks": 40,
-  "success_rate_pct": 85.0,
-  "p50_total_ms": 369.0,
-  "p90_total_ms": 7125.0,
+  "captured_at": "2026-12-18T20:18:59+1100",
+  "tasks": 29,
+  "success_rate_pct": 93.1,
+  "p50_total_ms": 202.0,
+  "p90_total_ms": 3309.0,
   "p50_queue_wait_ms": 1.0,
-  "p50_observe_ms": 57.5,
+  "p50_observe_ms": 61.0,
   "p50_encode_ms": 0.0,
   "p50_model_ms": 0.0,
-  "p50_ttfa_ms": 2928.0,
+  "p50_ttfa_ms": 3609.0,
   "p50_action_ms": 1.0,
   "p50_settle_ms": 0.0,
-  "p50_engram_route_us": 924.0,
-  "p50_tok_per_sec": 241.9,
-  "p50_vision_image_bytes": 49062.0,
+  "p50_engram_route_us": 1665.5,
+  "p50_tok_per_sec": 211.9,
+  "p50_vision_image_bytes": 62128.0,
   "som_frame_resolution": "720x1532",
   "macro_reflex_hits": 0,
-  "speculative_obs_hits": 14,
+  "speculative_obs_hits": 7,
   "lane_share_pct": {
-    "instant_1ms": 52.3,
-    "engram_reflex": 6.8,
-    "engram_text_llm": 4.5,
-    "vision_vlm": 36.4
+    "instant_1ms": 72.4,
+    "engram_reflex": 3.4,
+    "engram_text_llm": 3.4,
+    "vision_vlm": 20.7
   },
-  "stuck_events": 3
+  "stuck_events": 1
 }
