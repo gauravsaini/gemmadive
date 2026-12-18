@@ -192,6 +192,15 @@ def main() -> int:
     args = ap.parse_args()
 
     ensure_accessibility_enabled(args.serial)
+    run_adb(args.serial, "shell", "input keyevent KEYCODE_WAKEUP; wm dismiss-keyguard")
+    win_state = run_adb(args.serial, "shell", "dumpsys window | grep -E 'isKeyguardShowing=true|u0 Bouncer'")
+    if "isKeyguardShowing=true" in win_state or "Bouncer" in win_state:
+        print(
+            "ERROR: Device screen is locked (secure Keyguard/Bouncer active). "
+            "Unlock the phone screen and re-run long_horizon_bench.py.",
+            file=sys.stderr,
+        )
+        return 2
 
     ver = run_adb(args.serial, "shell", "dumpsys package com.gemmadive.app | grep versionName | head -n 1")
     build_display_id = run_adb(args.serial, "shell", "getprop ro.build.display.id").strip()

@@ -270,11 +270,16 @@ object FrameRing {
     )
   }
 
+  // Satellite Principle #4: Pre-allocated static shift tables + pooled pixel row buffer (zero GC churn)
+  private val Y_SHIFTS = intArrayOf(-12, -10, -8, -6, -4, -2, 2, 4, 6, 8, 10, 12)
+  private val X_SHIFTS = intArrayOf(-14, -10, -6, -3, 3, 6, 10, 14)
+  private val rowBufLock = Any()
+  private var pooledRowBuf = IntArray(0)
+
   /**
-   * Principle 6 (Motion & Flow Cues):
-   * Cheap 1D vertical + horizontal shift search on the center 64x36 region of the 96x60 luma grid.
-   * Distinguishes `STATIC` (scroll hit bottom/top), `SCROLLED_UP`/`SCROLLED_DOWN`,
-   * `SLID_LEFT`/`SLID_RIGHT`, and `SCENE_CUT` in <0.15ms CPU time.
+   * Principle 6 (Motion & Flow Cues) + Satellite Principle #4 (Integer-Only Hot Loop):
+   * Pure integer 1D vertical + horizontal shift search on the center 64x36 region of the 96x60 grid.
+   * Zero floating-point math inside the 21-shift inner loops; converts to Float percentage once at exit.
    */
   fun estimateMotionFlow(
     prev: ByteArray,
@@ -292,54 +297,56 @@ object FrameRing {
     val y0 = marginY
     val y1 = h - marginY
     val count = ((x1 - x0) * (y1 - y0)).coerceAtLeast(1)
+    val maxPossibleSum = count * 255
 
-    fun shiftErrorPct(dx: Int, dy: Int): Float {
-      var sum = 0L
+    fun shiftErrorSum(dx: Int, dy: Int): Int {
+      var sum = 0
       for (y in y0 until y1) {
         val pRow = y * w
-        val cRow = (y + dy) * w
+        val cRow = (y + dy) * w + dx
         for (x in x0 until x1) {
           val pv = prev[pRow + x].toInt() and 0xFF
-          val cv = curr[cRow + x + dx].toInt() and 0xFF
-          sum += abs(pv - cv)
+          val cv = curr[cRow + x].toInt() and 0xFF
+          val diff = pv - cv
+          sum += if (diff >= 0) diff else -diff
         }
       }
-      return ((sum.toDouble() / (count * 255.0)) * 100.0).toFloat()
+      return sum
     }
 
-    val zeroErr = shiftErrorPct(0, 0)
-    if (zeroErr < CHANGE_THRESHOLD_PCT) {
-      return MotionFlow(0, 0, MotionDirection.STATIC, zeroErr)
+    val zeroSum = shiftErrorSum(0, 0)
+    // CHANGE_THRESHOLD_PCT = 1.8% -> zeroSum * 1000 < maxPossibleSum * 18
+    if (zeroSum.toLong() * 1000L < maxPossibleSum.toLong() * 18L) {
+      val zeroPct = (zeroSum * 100f) / maxPossibleSum.toFloat()
+      return MotionFlow(0, 0, MotionDirection.STATIC, zeroPct)
     }
 
     var bestDx = 0
     var bestDy = 0
-    var bestErr = zeroErr
+    var bestSum = zeroSum
 
-    // Vertical scroll shifts (dy < 0 means content moved UP, i.e. user scrolled down)
-    val yShifts = intArrayOf(-12, -10, -8, -6, -4, -2, 2, 4, 6, 8, 10, 12)
-    for (dy in yShifts) {
-      val err = shiftErrorPct(0, dy)
-      if (err < bestErr) {
-        bestErr = err
+    for (i in Y_SHIFTS.indices) {
+      val dy = Y_SHIFTS[i]
+      val s = shiftErrorSum(0, dy)
+      if (s < bestSum) {
+        bestSum = s
         bestDx = 0
         bestDy = dy
       }
     }
 
-    // Horizontal tab/carousel slide shifts
-    val xShifts = intArrayOf(-14, -10, -6, -3, 3, 6, 10, 14)
-    for (dx in xShifts) {
-      val err = shiftErrorPct(dx, 0)
-      if (err < bestErr) {
-        bestErr = err
+    for (i in X_SHIFTS.indices) {
+      val dx = X_SHIFTS[i]
+      val s = shiftErrorSum(dx, 0)
+      if (s < bestSum) {
+        bestSum = s
         bestDx = dx
         bestDy = 0
       }
     }
 
-    // Require at least 25% error reduction over zero-shift to classify as coherent motion flow.
-    val coherent = (bestDx != 0 || bestDy != 0) && bestErr <= zeroErr * 0.75f
+    // Coherent motion requires >= 25% integer error reduction (bestSum * 4 <= zeroSum * 3)
+    val coherent = (bestDx != 0 || bestDy != 0) && (bestSum.toLong() * 4L <= zeroSum.toLong() * 3L)
     val dir = when {
       !coherent -> MotionDirection.SCENE_CUT
       bestDy < 0 -> MotionDirection.SCROLLED_UP
@@ -347,11 +354,12 @@ object FrameRing {
       bestDx < 0 -> MotionDirection.SLID_LEFT
       else -> MotionDirection.SLID_RIGHT
     }
+    val bestErrPct = (bestSum * 100f) / maxPossibleSum.toFloat()
     return MotionFlow(
       dx = if (coherent) bestDx else 0,
       dy = if (coherent) bestDy else 0,
       direction = dir,
-      matchErrorPct = bestErr,
+      matchErrorPct = bestErrPct,
     )
   }
 
@@ -374,34 +382,40 @@ object FrameRing {
     val out = ByteArray(THUMB_W * THUMB_H)
     val w = max(1, bmp.width)
     val h = max(1, bmp.height)
-    val rowBuf = IntArray(w)
-    var idx = 0
-    for (ty in 0 until THUMB_H) {
-      val sy = ((ty * h) + h / 2) / THUMB_H
-      val y = sy.coerceIn(0, h - 1)
-      bmp.getPixels(rowBuf, 0, w, 0, y, w, 1)
-      for (tx in 0 until THUMB_W) {
-        val sx = ((tx * w) + w / 2) / THUMB_W
-        val x = sx.coerceIn(0, w - 1)
-        val px = rowBuf[x]
-        val r = (px shr 16) and 0xFF
-        val g = (px shr 8) and 0xFF
-        val b = px and 0xFF
-        val yLuma = ((r * 77 + g * 150 + b * 29) shr 8).coerceIn(0, 255)
-        out[idx++] = yLuma.toByte()
+    synchronized(rowBufLock) {
+      var rowBuf = pooledRowBuf
+      if (rowBuf.size < w) {
+        rowBuf = IntArray(w)
+        pooledRowBuf = rowBuf
+      }
+      var idx = 0
+      for (ty in 0 until THUMB_H) {
+        val sy = ((ty * h) + h / 2) / THUMB_H
+        val y = if (sy < 0) 0 else if (sy >= h) h - 1 else sy
+        bmp.getPixels(rowBuf, 0, w, 0, y, w, 1)
+        for (tx in 0 until THUMB_W) {
+          val sx = ((tx * w) + w / 2) / THUMB_W
+          val x = if (sx < 0) 0 else if (sx >= w) w - 1 else sx
+          val px = rowBuf[x]
+          val r = (px ushr 16) and 0xFF
+          val g = (px ushr 8) and 0xFF
+          val b = px and 0xFF
+          val yLuma = (r * 77 + g * 150 + b * 29) ushr 8
+          out[idx++] = (if (yLuma > 255) 255 else yLuma).toByte()
+        }
       }
     }
     return out
   }
 
   fun meanAbsDiffPct(a: ByteArray, b: ByteArray): Float {
-    if (a.size != b.size || a.isEmpty()) return 100f
-    var sum = 0L
-    for (i in a.indices) {
-      val av = a[i].toInt() and 0xFF
-      val bv = b[i].toInt() and 0xFF
-      sum += abs(av - bv)
+    val n = a.size
+    if (n != b.size || n == 0) return 100f
+    var sum = 0
+    for (i in 0 until n) {
+      val diff = (a[i].toInt() and 0xFF) - (b[i].toInt() and 0xFF)
+      sum += if (diff >= 0) diff else -diff
     }
-    return ((sum.toDouble() / (a.size * 255.0)) * 100.0).toFloat()
+    return (sum * 100f) / (n * 255).toFloat()
   }
 }

@@ -85,7 +85,7 @@ object SpeculativeTreeCache {
     if (currentWindowToken.isEmpty() || snap.windowToken != currentWindowToken) return null
     val ttl = when {
       maxAgeMs > 0L -> maxAgeMs
-      snap.fromSettled -> SETTLED_MAX_AGE_MS
+      snap.fromSettled -> DeviceTimerCalibrator.settledCacheTtlMs()
       else -> DEFAULT_MAX_AGE_MS
     }
     val age = nowMs - snap.capturedAtMs
@@ -104,7 +104,7 @@ object SpeculativeTreeCache {
     val snap = latest ?: return null
     val ttl = when {
       maxAgeMs > 0L -> maxAgeMs
-      snap.fromSettled -> SETTLED_MAX_AGE_MS
+      snap.fromSettled -> DeviceTimerCalibrator.settledCacheTtlMs()
       else -> DEFAULT_MAX_AGE_MS
     }
     val age = nowMs - snap.capturedAtMs
@@ -125,7 +125,7 @@ object SpeculativeTreeCache {
     latest = null
     if (currentWindowToken.isEmpty() || snap.windowToken != currentWindowToken) return null
     val ttl = if (snap.fromSettled && maxAgeMs == DEFAULT_MAX_AGE_MS) {
-      SETTLED_MAX_AGE_MS
+      DeviceTimerCalibrator.settledCacheTtlMs()
     } else {
       maxAgeMs
     }
@@ -148,5 +148,6 @@ object SpeculativeTreeCache {
       lastPrefetchScheduledAtMs = -10_000L
       invalidationEpoch = 0L
     }
+    DeviceTimerCalibrator.resetForTest()
   }
 }

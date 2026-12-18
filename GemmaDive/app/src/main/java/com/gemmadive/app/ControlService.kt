@@ -151,6 +151,7 @@ class ControlService : AccessibilityService() {
 
   private fun markOwnAction() {
     lastOwnActionElapsed = SystemClock.elapsedRealtime()
+    IdleScreenPrefiller.cancelPending()
     SpeculativeTreeCache.invalidate()
     FrameRing.invalidateOnUiChange()
   }
@@ -265,7 +266,16 @@ class ControlService : AccessibilityService() {
       } else {
         SpeculativeTreeCache.storeSettled(snap)
       }
-      if (stored) snap else null
+      if (stored) {
+        if (!VoiceBus.busy && CommandChainRunner.queuedCount() == 0) {
+          IdleScreenPrefiller.scheduleIfIdle(
+            snapshot = snap,
+            whereProvider = ::foregroundLabel,
+            installedAppsProvider = { if (isForegroundHomeLauncher()) installedAppLabelsCsv(55) else "" },
+          )
+        }
+        snap
+      } else null
     } catch (_: Exception) {
       null
     }
@@ -373,6 +383,7 @@ class ControlService : AccessibilityService() {
       )
     ) {
       lastManualUserClickElapsed = now
+      IdleScreenPrefiller.cancelPending()
       SpeculativeTreeCache.invalidate()
       FrameRing.invalidateOnUiChange()
       val reason = if (eventType == AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED) {
@@ -390,14 +401,22 @@ class ControlService : AccessibilityService() {
         // Ignore our own injected dispatchGesture strokes; real finger touch yields control immediately.
         if (now - lastGestureDispatchElapsed > UserInterventionDetector.OWN_TOUCH_GRACE_MS) {
           lastManualUserClickElapsed = now
+          IdleScreenPrefiller.cancelPending()
           SpeculativeTreeCache.invalidate()
           FrameRing.invalidateOnUiChange()
         }
       }
       AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED,
-      AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED -> {
+      AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED,
+      AccessibilityEvent.TYPE_VIEW_SCROLLED -> {
         if (eventPkg != null && !isOwnPkg) {
-          settleSignal.notifyEvent()
+          IdleScreenPrefiller.cancelPending()
+          if (eventType != AccessibilityEvent.TYPE_VIEW_SCROLLED) {
+            settleSignal.notifyEvent()
+          }
+          if (!chainActive && eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+            prefetchSettledWindowAsync()
+          }
         }
       }
     }
@@ -955,7 +974,7 @@ class ControlService : AccessibilityService() {
       if (el.editable) {
         node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
         val clicked = node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-        if (clicked && awaitFocusedEditable(140) != null) return true
+        if (clicked && awaitFocusedEditable(DeviceTimerCalibrator.editableFocusWaitMs()) != null) return true
       } else if (node.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
         return true
       }
@@ -1350,7 +1369,11 @@ class ControlService : AccessibilityService() {
     return "$pkg|${root.windowId}|${state.sig}|${state.nodes}|${focus?.label}|${focus?.value}|$winCount"
   }
 
-  suspend fun awaitSettled(beforeSig: String, minWaitMs: Long = 20, maxWaitMs: Long = 420) {
+  suspend fun awaitSettled(
+    beforeSig: String,
+    minWaitMs: Long = DeviceTimerCalibrator.settleMinWaitMs(),
+    maxWaitMs: Long = 420,
+  ) {
     val started = System.currentTimeMillis()
     val deadline = started + maxWaitMs
     var seenSeq = settleSignal.seq()
@@ -1360,7 +1383,7 @@ class ControlService : AccessibilityService() {
       val waitMs = (deadline - System.currentTimeMillis()).coerceAtLeast(0L)
       val firstHit = settleSignal.awaitChangeAfter(
         afterSeq = seenSeq,
-        timeoutMs = waitMs.coerceAtMost(minWaitMs.coerceAtLeast(45L)),
+        timeoutMs = waitMs.coerceAtMost(minWaitMs.coerceAtLeast(DeviceTimerCalibrator.MIN_SETTLE_POLL_MS)),
       )
       if (firstHit != null) {
         seenSeq = firstHit

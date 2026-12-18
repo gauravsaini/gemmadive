@@ -35,6 +35,7 @@ data class EngramContext(
   val ngram2: Long,
   val ngram3: Long,
   val globalFp: Long = 0L,
+  val queryVecInt8: ByteArray = ByteArray(0),
 )
 
 data class EngramDecision(
@@ -232,7 +233,8 @@ object UiEngram {
     val (verb, slot) = extractVerbAndSlot(instruction)
     val stripped = stripSlotPayload(instruction, slot)
     val normStripped = stripped.trim()
-    val qVec = embedTextRms("$verb $stripped")
+    val qInt8 = embedTextInt8("$verb $stripped")
+    val qVec = dequantizeToRmsFloat(qInt8)
     // For non-English/unclassified verbs ("act"), mix the Unicode instruction stem so distinct
     // multilingual commands on the same screen (e.g. Spanish/Hindi/Arabic/Japanese) never collide.
     val verbKey = if (verb == "act") strHash64(stripped) else strHash64(verb)
@@ -255,6 +257,7 @@ object UiEngram {
       ngram2 = if (h2 == 0L) 2L else h2,
       ngram3 = if (h3 == 0L) 3L else h3,
       globalFp = gFp,
+      queryVecInt8 = qInt8,
     )
   }
 
@@ -476,6 +479,7 @@ object UiEngram {
     }
     if (!hitsFound) return null
 
+    val qInt8 = if (ctx.queryVecInt8.size == VEC_DIM) ctx.queryVecInt8 else quantizeVec(ctx.queryVec)
     synchronized(lock) {
       for ((order, fp) in ngrams) {
         for (head in HEAD_MODS.indices) {
@@ -483,7 +487,7 @@ object UiEngram {
           if (headerFps[slotIdx] != fp || headerOrders[slotIdx].toInt() != order) continue
           val rec = readSlotMatching(buf, slotIdx, fp, order) ?: continue
           val sig = "${rec.order}|${rec.actionKind}|${rec.selectorId}|${rec.selectorKind}|${rec.selectorLabel}|${rec.extra}"
-          val dot = rmsDotGate(ctx.queryVec, rec.keyVec)
+          val dot = int8CosineGate(qInt8, rec.keyVec)
           val existing = groups[sig]
           if (existing == null) {
             groups[sig] = CandidateGroup(rec, 1, dot)
@@ -714,7 +718,7 @@ object UiEngram {
       else -> return false
     }
 
-    val qKey = quantizeVec(ctx.queryVec)
+    val qKey = if (ctx.queryVecInt8.size == VEC_DIM) ctx.queryVecInt8 else quantizeVec(ctx.queryVec)
     val isGlobalAction = actionKind == KIND_OPEN_APP || actionKind == KIND_HOME || actionKind == KIND_RECENTS
     val orders = if (isGlobalAction && ctx.globalFp != 0L) {
       listOf(1 to ctx.ngram1, 2 to ctx.ngram2, 3 to ctx.ngram3, 1 to ctx.globalFp)
@@ -997,17 +1001,41 @@ object UiEngram {
       }
     }
 
-    val scored = elements.filter { it.index !in mustKeep }.map { el ->
-      val vec = embedTextRms("${el.label} ${el.identifier} ${el.kind}")
-      val sim = dot(queryVec, vec) + (if (el.actionable) 0.25f else 0f)
-      el to sim
-    }.sortedByDescending { it.second }
+    val qQuant = quantizeVec(queryVec)
+    val scratchAcc = IntArray(VEC_DIM)
+    val scratchBytes = ByteArray(VEC_DIM)
+    val candidates = ArrayList<DiveElement>(elements.size)
+    val candidateScores = IntArray(elements.size)
+    for (i in elements.indices) {
+      val el = elements[i]
+      if (el.index in mustKeep) continue
+      embedTextInt8Into(scratchAcc, scratchBytes, "${el.label} ${el.identifier} ${el.kind}")
+      var dotSum = 0
+      for (k in 0 until VEC_DIM) {
+        dotSum += qQuant[k].toInt() * scratchBytes[k].toInt()
+      }
+      // 0.25f bonus in scaled Int8^2 space (~42^2 * 16 * 0.25 = 7056)
+      val score = dotSum + (if (el.actionable) 7056 else 0)
+      val pos = candidates.size
+      candidates.add(el)
+      candidateScores[pos] = score
+    }
 
-    val picked = LinkedHashSet<Int>()
+    val picked = LinkedHashSet<Int>(cap)
     picked.addAll(mustKeep)
-    for ((el, _) in scored) {
-      if (picked.size >= cap) break
-      picked.add(el.index)
+    val used = BooleanArray(candidates.size)
+    while (picked.size < cap) {
+      var bestIdx = -1
+      var bestScore = Int.MIN_VALUE
+      for (i in candidates.indices) {
+        if (!used[i] && candidateScores[i] > bestScore) {
+          bestScore = candidateScores[i]
+          bestIdx = i
+        }
+      }
+      if (bestIdx < 0) break
+      used[bestIdx] = true
+      picked.add(candidates[bestIdx].index)
     }
     return elements.filter { it.index in picked }
   }
@@ -1059,76 +1087,130 @@ object UiEngram {
     }
   }
 
-  private fun normalizeTextForTrigrams(text: String): String {
-    if (text.isEmpty()) return ""
-    val sb = StringBuilder(text.length + 2)
-    sb.append(' ')
+  // Precomputed 257-entry Q16 sigmoid lookup table for 1 / (1 + exp(-7.2 * cos)) across cos in [-1..+1].
+  private val SIGMOID_COS_LUT_Q16: IntArray = IntArray(257) { idx ->
+    val cos = (idx - 128) / 128.0
+    val s = 1.0 / (1.0 + exp(-7.2 * cos))
+    (s * 65536.0 + 0.5).toInt().coerceIn(0, 65536)
+  }
+
+  /** Integer Newton square root for non-negative Long values (zero floating-point ops). */
+  internal fun isqrtLong(n: Long): Long {
+    if (n <= 0L) return 0L
+    if (n <= 3L) return 1L
+    var x = 1L shl ((64 - java.lang.Long.numberOfLeadingZeros(n) + 1) ushr 1)
+    while (true) {
+      val next = (x + n / x) ushr 1
+      if (next >= x) return x
+      x = next
+    }
+  }
+
+  /** Pure integer trigram embedding -> Int8 [-127..127] without intermediate StringBuilder or FloatArray. */
+  internal fun embedTextInt8(text: String): ByteArray {
+    val acc = IntArray(VEC_DIM)
+    val out = ByteArray(VEC_DIM)
+    embedTextInt8Into(acc, out, text)
+    return out
+  }
+
+  internal fun embedTextInt8Into(acc: IntArray, out: ByteArray, text: String) {
+    java.util.Arrays.fill(acc, 0)
+    java.util.Arrays.fill(out, 0.toByte())
+    if (text.isEmpty()) return
+    val chars = CharArray(text.length + 2)
+    var len = 0
+    chars[len++] = ' '
     var prevSpace = true
-    for (ch in text) {
+    for (i in text.indices) {
+      val ch = text[i]
       val keep = ch.isLetterOrDigit() || ch == '{' || ch == '}'
       if (keep) {
-        sb.append(ch.lowercaseChar())
+        chars[len++] = ch.lowercaseChar()
         prevSpace = false
       } else if (!prevSpace) {
-        sb.append(' ')
+        chars[len++] = ' '
         prevSpace = true
       }
     }
-    if (!prevSpace) sb.append(' ')
-    return if (sb.length <= 2) "" else sb.toString()
+    if (!prevSpace) chars[len++] = ' '
+    if (len <= 2) return
+
+    val lastStart = (len - 3).coerceAtLeast(0)
+    for (i in 0..lastStart) {
+      val end = min(len, i + 3)
+      var h = -3750763034362895579L
+      for (k in i until end) {
+        h = (h xor chars[k].code.toLong()) * 1099511628211L
+      }
+      val mixed = mix64(h)
+      val bucket = ((mixed ushr 1) % VEC_DIM.toLong()).toInt()
+      acc[bucket] += if ((mixed and 1L) == 0L) 1 else -1
+    }
+
+    var sumSq = 0L
+    for (i in 0 until VEC_DIM) {
+      val v = acc[i].toLong()
+      sumSq += v * v
+    }
+    if (sumSq == 0L) return
+    val rmsQ8 = isqrtLong(sumSq shl 16).coerceAtLeast(1L)
+    for (i in 0 until VEC_DIM) {
+      val num = acc[i].toLong() * 168L * 256L
+      val rounded = if (num >= 0L) (num + rmsQ8 / 2L) / rmsQ8 else (num - rmsQ8 / 2L) / rmsQ8
+      out[i] = rounded.toInt().coerceIn(-127, 127).toByte()
+    }
   }
 
-  private fun embedTextRms(text: String): FloatArray {
-    val vec = FloatArray(VEC_DIM)
-    val padded = normalizeTextForTrigrams(text)
-    if (padded.isEmpty()) return vec
-    for (i in 0..(padded.length - 3).coerceAtLeast(0)) {
-      val end = min(padded.length, i + 3)
-      val h = strHash64Range(padded, i, end)
-      val bucket = ((h ushr 1) % VEC_DIM.toLong()).toInt()
-      val sign = if ((h and 1L) == 0L) 1f else -1f
-      vec[bucket] += sign
+  private fun dequantizeToRmsFloat(qInt8: ByteArray): FloatArray {
+    val out = FloatArray(VEC_DIM)
+    var sumSq = 0f
+    for (i in 0 until min(VEC_DIM, qInt8.size)) {
+      val v = qInt8[i].toFloat()
+      out[i] = v
+      sumSq += v * v
     }
-    var meanSq = 0f
-    for (v in vec) meanSq += v * v
-    meanSq /= VEC_DIM.toFloat()
-    val invRms = 1f / sqrt(meanSq + 1e-5f)
-    for (i in vec.indices) vec[i] *= invRms
-    return vec
+    if (sumSq <= 1e-6f) return out
+    val invRms = 1f / sqrt(sumSq / VEC_DIM.toFloat() + 1e-5f)
+    for (i in 0 until VEC_DIM) out[i] *= invRms
+    return out
   }
 
   private fun quantizeVec(vec: FloatArray): ByteArray {
     val out = ByteArray(VEC_DIM)
-    for (i in 0 until VEC_DIM) {
+    for (i in 0 until min(VEC_DIM, vec.size)) {
       val scaled = (vec[i] * 42f).roundToInt().coerceIn(-127, 127)
       out[i] = scaled.toByte()
     }
     return out
   }
 
-  /** DeepSeek Engram Eq. (4): alpha = sigma(RMSNorm(q)^T RMSNorm(k) / sqrt(d)). */
-  private fun rmsDotGate(queryRms: FloatArray, keyQuant: ByteArray): Float {
-    val key = FloatArray(VEC_DIM)
-    var meanSq = 0f
+  /**
+   * Satellite Principle #4 — Integer-Only Cosine Gate (DeepSeek Engram Eq. 4):
+   * Pure Int8*Int8 register dot product + integer Newton sqrt + Q16 sigmoid LUT.
+   * Zero FloatArray allocations, zero exp()/sqrt() float calls in the hot probe loop.
+   */
+  internal fun int8CosineGate(queryQuant: ByteArray, keyQuant: ByteArray): Float {
+    var dotSum = 0
+    var qSq = 0
+    var kSq = 0
     for (i in 0 until VEC_DIM) {
-      val v = keyQuant[i].toFloat()
-      key[i] = v
-      meanSq += v * v
+      val q = queryQuant[i].toInt()
+      val k = keyQuant[i].toInt()
+      dotSum += q * k
+      qSq += q * q
+      kSq += k * k
     }
-    if (meanSq <= 1e-6f) return 0.5f
-    val invRms = 1f / sqrt(meanSq / VEC_DIM.toFloat() + 1e-5f)
-    var sum = 0f
-    for (i in 0 until VEC_DIM) {
-      sum += queryRms[i] * (key[i] * invRms)
-    }
-    val scaled = (sum / sqrt(VEC_DIM.toFloat())) * 1.8f
-    return (1f / (1f + exp(-scaled))).coerceIn(0f, 1f)
-  }
-
-  private fun dot(a: FloatArray, b: FloatArray): Float {
-    var s = 0f
-    for (i in 0 until min(a.size, b.size)) s += a[i] * b[i]
-    return s / VEC_DIM.toFloat()
+    if (qSq == 0 || kSq == 0) return 0.5f
+    val denom = isqrtLong(qSq.toLong() * kSq.toLong()).coerceAtLeast(1L)
+    val cosQ10 = ((dotSum.toLong() * 1024L) / denom).toInt().coerceIn(-1024, 1024)
+    val shifted = cosQ10 + 1024 // 0..2048
+    val idx = (shifted ushr 3).coerceIn(0, 256)
+    val rem = shifted and 7
+    val lo = SIGMOID_COS_LUT_Q16[idx]
+    val hi = SIGMOID_COS_LUT_Q16[min(256, idx + 1)]
+    val q16 = lo + ((hi - lo) * rem) / 8
+    return (q16.toFloat() / 65536f).coerceIn(0f, 1f)
   }
 
   internal fun slotIndex(fp: Long, order: Int, head: Int): Int {

@@ -82,6 +82,12 @@ class StreamingInputBuffer(
 
     val topNorm = CommandChainRunner.normalizePhrase(clean.first()).ifEmpty { clean.first().lowercase() }
     val prev = frames.lastOrNull()
+    if (prev != null) {
+      val deltaMs = nowMs - prev.atMs
+      if (deltaMs in 15L..450L) {
+        DeviceTimerCalibrator.recordAsrJitterSample(deltaMs)
+      }
+    }
 
     // Jitter filter: ignore transient 1-char retraction within 150ms of the previous partial.
     val isTransientRetraction = prev != null &&
@@ -90,8 +96,8 @@ class StreamingInputBuffer(
       prev.topNorm.startsWith(topNorm) &&
       (prev.topNorm.length - topNorm.length) <= 2
 
-    val effectiveCandidates = if (isTransientRetraction) prev!!.candidates else clean
-    val effectiveNorm = if (isTransientRetraction) prev!!.topNorm else topNorm
+    val effectiveCandidates = if (isTransientRetraction && prev != null) prev.candidates else clean
+    val effectiveNorm = if (isTransientRetraction && prev != null) prev.topNorm else topNorm
 
     val textChanged = effectiveNorm != lastStableNorm
     if (!textChanged) {
@@ -132,9 +138,10 @@ class StreamingInputBuffer(
     nowMs: Long = clockMs(),
   ): Long = synchronized(lock) {
     val silent = isAcousticSilenceAfterSpeech(nowMs)
+    val calibratedFastPause = DeviceTimerCalibrator.ultraFastSpeechPauseMs()
     return@synchronized when {
       isInstantOrReflex && (stableCount >= 2 || silent) ->
-        minOf(basePauseMs, ULTRA_FAST_PAUSE_MS)
+        minOf(basePauseMs, calibratedFastPause)
       !isInstantOrReflex && stableCount >= 2 && silent ->
         minOf(basePauseMs, ACOUSTIC_SILENCE_PAUSE_MS)
       else -> basePauseMs

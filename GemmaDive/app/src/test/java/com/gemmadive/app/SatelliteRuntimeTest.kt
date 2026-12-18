@@ -172,4 +172,174 @@ class SatelliteRuntimeTest {
     assertNotNull(eagerZoom)
     assertEquals(DiveAction.Zoom(index = 7), eagerZoom!!.first)
   }
+
+  @Test
+  fun wave2_4_integerOnlyHotLoopsMatchCosineGateAndInstantGrammarZeroRegex() {
+    // 1. Exact integer Newton square root
+    assertEquals(0L, UiEngram.isqrtLong(0L))
+    assertEquals(1L, UiEngram.isqrtLong(1L))
+    assertEquals(100L, UiEngram.isqrtLong(10_000L))
+    assertEquals(123_456_789L, UiEngram.isqrtLong(123_456_789L * 123_456_789L))
+
+    // 2. Pure Int8 trigram embedding + Q16 LUT cosine gate
+    val qSameA = UiEngram.embedTextInt8("tap software information")
+    val qSameB = UiEngram.embedTextInt8("tap software information")
+    val qRelated = UiEngram.embedTextInt8("tap software update")
+    val qUnrelated = UiEngram.embedTextInt8("swipe left on camera gallery")
+
+    val gateIdentical = UiEngram.int8CosineGate(qSameA, qSameB)
+    val gateRelated = UiEngram.int8CosineGate(qSameA, qRelated)
+    val gateUnrelated = UiEngram.int8CosineGate(qSameA, qUnrelated)
+    assertTrue("Identical query gate must exceed 0.99, got $gateIdentical", gateIdentical > 0.99f)
+    assertTrue("Related query gate ($gateRelated) must exceed unrelated ($gateUnrelated)", gateRelated > gateUnrelated)
+    assertEquals(0.5f, UiEngram.int8CosineGate(ByteArray(16), qSameA), 0.001f)
+
+    // 3. Zero-regex ASCII word normalization + allocation-free top-1/runner-up InstantGrammar
+    assertEquals("tap software information", InstantGrammar.normalizeAsciiWordsFast("  Tap   \"Software-Information!\" "))
+    val controls = listOf(
+      DiveElement(1, "ViewGroup", "Connections \u00B7 Wi-Fi, Bluetooth", 540, 600, clickable = true),
+      DiveElement(2, "ViewGroup", "Software update", 540, 1200, clickable = true),
+      DiveElement(3, "ViewGroup", "Software information \u00B7 Android version, Build", 540, 1480, clickable = true),
+    )
+    val hit = InstantGrammar.match("tap software information", controls, focusedField = null)
+    assertTrue("Expected TapElement #3, got $hit", hit is InstantGrammar.InstantOp.TapElement)
+    assertEquals(3, (hit as InstantGrammar.InstantOp.TapElement).element.index)
+  }
+
+  @Test
+  fun wave2_7_selfCalibratingDeviceTimersComputeRollingP90WithinSafetyRails() {
+    DeviceTimerCalibrator.resetForTest()
+    try {
+      // Below 4 samples -> exact baseline defaults preserved
+      assertEquals(DeviceTimerCalibrator.DEFAULT_ULTRA_FAST_SPEECH_PAUSE_MS, DeviceTimerCalibrator.ultraFastSpeechPauseMs())
+      assertEquals(DeviceTimerCalibrator.DEFAULT_SETTLED_CACHE_TTL_MS, DeviceTimerCalibrator.settledCacheTtlMs())
+      assertEquals(DeviceTimerCalibrator.DEFAULT_EDITABLE_FOCUS_WAIT_MS, DeviceTimerCalibrator.editableFocusWaitMs())
+      assertEquals(DeviceTimerCalibrator.DEFAULT_SETTLE_MIN_WAIT_MS, DeviceTimerCalibrator.settleMinWaitMs())
+
+      // Fast flagship samples -> timers tighten smoothly above safety floor
+      repeat(10) {
+        DeviceTimerCalibrator.recordStepSample(observeMs = 6L, settleMs = 80L)
+        DeviceTimerCalibrator.recordAsrJitterSample(deltaMs = 60L)
+      }
+      assertTrue(DeviceTimerCalibrator.ultraFastSpeechPauseMs() in DeviceTimerCalibrator.MIN_SPEECH_PAUSE_MS..130L)
+      assertTrue(DeviceTimerCalibrator.settleMinWaitMs() in DeviceTimerCalibrator.MIN_SETTLE_POLL_MS..30L)
+      assertTrue(DeviceTimerCalibrator.editableFocusWaitMs() in DeviceTimerCalibrator.MIN_FOCUS_WAIT_MS..130L)
+
+      // Slow budget phone samples -> p90 auto-expands up to hard safety ceilings, never exceeding max rails
+      DeviceTimerCalibrator.resetForTest()
+      repeat(20) { idx ->
+        val slowObs = if (idx >= 17) 350L else 110L
+        val slowSettle = if (idx >= 17) 900L else 480L
+        val slowJitter = if (idx >= 17) 380L else 260L
+        DeviceTimerCalibrator.recordStepSample(observeMs = slowObs, settleMs = slowSettle)
+        DeviceTimerCalibrator.recordAsrJitterSample(deltaMs = slowJitter)
+      }
+      assertTrue(DeviceTimerCalibrator.p90ObserveMs() >= 110L)
+      assertTrue(DeviceTimerCalibrator.p90SettleMs() >= 480L)
+      assertEquals(DeviceTimerCalibrator.MAX_SPEECH_PAUSE_MS, DeviceTimerCalibrator.ultraFastSpeechPauseMs())
+      assertEquals(DeviceTimerCalibrator.MAX_SETTLED_CACHE_TTL_MS, DeviceTimerCalibrator.settledCacheTtlMs())
+      assertEquals(DeviceTimerCalibrator.MAX_FOCUS_WAIT_MS, DeviceTimerCalibrator.editableFocusWaitMs())
+      assertEquals(DeviceTimerCalibrator.MAX_SETTLE_POLL_MS, DeviceTimerCalibrator.settleMinWaitMs())
+    } finally {
+      DeviceTimerCalibrator.resetForTest()
+    }
+  }
+
+  @Test
+  fun wave2_1_idleScreenPrefillerBuildsCompactTop14PrefaceAndUltraShortDeltaTurn() {
+    val elements = (1..22).map { i ->
+      DiveElement(
+        index = i,
+        kind = if (i == 2) "EditText" else "ViewGroup",
+        label = "Setting option $i",
+        cx = 540,
+        cy = 120 * i,
+        editable = (i == 2),
+        clickable = true,
+        identifier = "row_$i",
+      )
+    }
+    val prepared = IdleScreenPrefiller.buildIdlePreface(
+      pkg = "com.android.settings",
+      screenHash = 987654321L,
+      where = "Settings",
+      elements = elements,
+      screenW = 1440,
+      screenH = 3120,
+      installedAppsCsv = "",
+      uiLang = "English",
+    )
+    assertEquals("com.android.settings", prepared.pkg)
+    assertEquals(IdleScreenPrefiller.MAX_IDLE_CONTROLS, prepared.includedIndices.size)
+    assertTrue("Editable field #2 must be prioritized in Top-14 preface", 2 in prepared.includedIndices)
+    assertTrue(prepared.systemPrompt.startsWith(SYSTEM_TEXT_LANE))
+    assertTrue(prepared.systemPrompt.contains("2:Setting option 2|E@"))
+
+    val deltaTurn = IdleScreenPrefiller.buildDeltaUserTurnForPrefilledScreen(
+      effective = "tap Setting option 5",
+      directTargets = listOf(elements[4]),
+      alreadyTapped = emptySet(),
+      engramHint = "",
+      engramGate = 0f,
+      focusedField = null,
+      note = "",
+    )
+    assertTrue(
+      "Delta user turn (${deltaTurn.length} chars) must save >65% vs prefilled screen preface (${prepared.systemPrompt.length} chars)",
+      deltaTurn.length * 100 < prepared.systemPrompt.length * 35,
+    )
+    assertTrue(deltaTurn.contains("Instruction: tap Setting option 5"))
+    assertTrue(deltaTurn.contains("-> tap 5"))
+  }
+
+  @Test
+  fun wave2_p90HotLoopLatencyGate() {
+    val tempDir = Files.createTempDirectory("engram_p90_gate").toFile()
+    try {
+      UiEngram.initWithFile(File(tempDir, "ui_engram.bin"), forceRebind = true)
+      val elements = (1..24).map { i ->
+        DiveElement(
+          index = i,
+          kind = "ViewGroup",
+          label = if (i == 18) "Software information \u00B7 Android version, Build" else "Row item $i",
+          cx = 540,
+          cy = 110 * i,
+          clickable = true,
+          identifier = "item_$i",
+        )
+      }
+      val target = elements[17]
+      val ctx = UiEngram.buildContext("com.android.settings", elements, 1440, 3120, emptyList(), "tap Software information")
+      UiEngram.recordTransition(ctx, DiveAction.Tap(target.index), target, listOf(target), 1440, 3120, 424242L)
+      UiEngram.recordTransition(ctx, DiveAction.Tap(target.index), target, listOf(target), 1440, 3120, 424242L)
+
+      // Warm JIT
+      repeat(50) {
+        InstantGrammar.match("tap software information", elements, null)
+        UiEngram.route("com.android.settings", elements, null, listOf(target), 1440, 3120, emptyList(), "tap Software information", false)
+      }
+
+      val grammarUs = DoubleArray(100)
+      val engramUs = DoubleArray(100)
+      for (i in 0 until 100) {
+        val t0 = System.nanoTime()
+        val gHit = InstantGrammar.match("tap software information", elements, null)
+        val t1 = System.nanoTime()
+        val eHit = UiEngram.route("com.android.settings", elements, null, listOf(target), 1440, 3120, emptyList(), "tap Software information", false)
+        val t2 = System.nanoTime()
+        assertNotNull(gHit)
+        assertEquals(EngramLane.REFLEX, eHit.lane)
+        grammarUs[i] = (t1 - t0) / 1_000.0
+        engramUs[i] = (t2 - t1) / 1_000.0
+      }
+      grammarUs.sort()
+      engramUs.sort()
+      val p90GrammarUs = grammarUs[89]
+      val p90EngramUs = engramUs[89]
+      assertTrue("Expected InstantGrammar p90 < 250us, got ${"%.1f".format(p90GrammarUs)}us", p90GrammarUs < 250.0)
+      assertTrue("Expected UiEngram Int8 route p90 < 350us, got ${"%.1f".format(p90EngramUs)}us", p90EngramUs < 350.0)
+    } finally {
+      tempDir.deleteRecursively()
+    }
+  }
 }

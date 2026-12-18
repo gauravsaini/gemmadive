@@ -114,17 +114,48 @@ object InstantGrammar {
     "^(?:open_app|openapp|launch_app|launch)\\s+(.+)$",
     RegexOption.IGNORE_CASE,
   )
+  private val typeDirectRegex = Regex(
+    "^(?:type|write|input)(?:\\s+(?:a\\s+|the\\s+)?(?:message|text)(?=\\s+\\S))?\\s+(.+)$",
+    RegexOption.IGNORE_CASE,
+  )
+  private val likhoDirectRegex = Regex("^(.+?)\\s+likho$", RegexOption.IGNORE_CASE)
+  private val tapPrefixRegex = Regex(
+    "^(?:tap|click|press|select|choose|dabao|daba|chuno)(?:\\s+on)?\\s+(.+)$",
+    RegexOption.IGNORE_CASE,
+  )
+  private val articlePrefixRegex = Regex("^(?:the\\s+|a\\s+|an\\s+)", RegexOption.IGNORE_CASE)
+  private val trailingControlNounRegex = Regex(
+    "\\s+(?:menu|button|btn|option|tab|row|item|control|icon|link|tile|card|switch|toggle|settings|setting|entry)$",
+    RegexOption.IGNORE_CASE,
+  )
+
+  /** Single-pass ASCII word normalizer (zero Regex or List<String> allocations). */
+  internal fun normalizeAsciiWordsFast(raw: String): String {
+    if (raw.isEmpty()) return ""
+    val sb = StringBuilder(raw.length)
+    var inWord = false
+    for (i in raw.indices) {
+      val ch = raw[i]
+      if (ch == '\'') continue
+      val c = if (ch in 'A'..'Z') (ch.code + 32).toChar() else ch
+      if ((c in 'a'..'z') || (c in '0'..'9')) {
+        sb.append(c)
+        inWord = true
+      } else if (inWord) {
+        sb.append(' ')
+        inWord = false
+      }
+    }
+    if (sb.isNotEmpty() && sb[sb.length - 1] == ' ') sb.setLength(sb.length - 1)
+    return sb.toString()
+  }
 
   /** True when the user only asked to open the Compose screen without specifying recipient or message body. */
   fun isBareComposeUtterance(utterance: String): Boolean {
     var clean = utterance.trim().trimEnd('.', '!', '?').trim()
     clean = fillerPrefix.replaceFirst(clean, "").trim()
     if (clean.isEmpty() || compoundConnector.containsMatchIn(clean)) return false
-    val norm = clean.lowercase()
-      .replace("'", "")
-      .split(Regex("[^a-z0-9]+"))
-      .filter { it.isNotEmpty() }
-      .joinToString(" ")
+    val norm = normalizeAsciiWordsFast(clean)
     return bareComposePattern.matches(norm)
   }
 
@@ -165,11 +196,7 @@ object InstantGrammar {
     clean = fillerPrefix.replaceFirst(clean, "").trim()
     if (clean.isEmpty()) return null
 
-    val normWords = clean.lowercase()
-      .replace("'", "")
-      .split(Regex("[^a-z0-9]+"))
-      .filter { it.isNotEmpty() }
-      .joinToString(" ")
+    val normWords = normalizeAsciiWordsFast(clean)
 
     // 1. Fixed whole-utterance primitives
     when (normWords) {
@@ -346,10 +373,7 @@ object InstantGrammar {
     }
 
     // 3. Direct 1ms "type <text>" (or "type message <text>") when a field is already focused on screen
-    val typeMatch = Regex(
-      "^(?:type|write|input)(?:\\s+(?:a\\s+|the\\s+)?(?:message|text)(?=\\s+\\S))?\\s+(.+)$",
-      RegexOption.IGNORE_CASE,
-    ).matchEntire(clean) ?: Regex("^(.+?)\\s+likho$", RegexOption.IGNORE_CASE).matchEntire(clean)
+    val typeMatch = typeDirectRegex.matchEntire(clean) ?: likhoDirectRegex.matchEntire(clean)
     if (typeMatch != null && focusedField != null) {
       val payload = typeMatch.groupValues[1].trim().trim('"', '\'', '\u201c', '\u201d')
       if (payload.isNotEmpty() && !payload.equals("message", ignoreCase = true)) {
@@ -358,8 +382,7 @@ object InstantGrammar {
     }
 
     // 4. Direct 1ms "tap <visible label>" when unambiguously present on the live screen.
-    val tapMatch = Regex("^(?:tap|click|press|select|choose|dabao|daba|chuno)(?:\\s+on)?\\s+(.+)$", RegexOption.IGNORE_CASE)
-      .matchEntire(clean)
+    val tapMatch = tapPrefixRegex.matchEntire(clean)
     if (tapMatch != null && elements.isNotEmpty()) {
       matchSingleVisibleElement(tapMatch.groupValues[1], elements)?.let {
         return InstantOp.TapElement(it)
@@ -400,6 +423,11 @@ object InstantGrammar {
     return null
   }
 
+  /**
+   * Satellite Principle #4 — Allocation-Free Integer Button Scoring Loop:
+   * Scans `elements` in a single pass tracking `(bestEl, bestScore, runnerUpEl, runnerUpScore)`
+   * without allocating intermediate `List`, `Pair`, or sorting arrays.
+   */
   private fun matchSingleVisibleElement(
     rawTarget: String,
     elements: List<DiveElement>,
@@ -407,43 +435,57 @@ object InstantGrammar {
     minMargin: Int = 1,
   ): DiveElement? {
     var targetRaw = rawTarget.trim().trim('"', '\'', '\u201c', '\u201d')
-      .replace(Regex("^(?:the\\s+|a\\s+|an\\s+)", RegexOption.IGNORE_CASE), "")
+      .replace(articlePrefixRegex, "")
       .trim()
-    val trailingFiller = Regex(
-      "\\s+(?:menu|button|btn|option|tab|row|item|control|icon|link|tile|card|switch|toggle|settings|setting|entry)$",
-      RegexOption.IGNORE_CASE,
-    )
     var prevLen = -1
     while (targetRaw.length != prevLen && targetRaw.contains(' ')) {
       prevLen = targetRaw.length
-      targetRaw = trailingFiller.replaceFirst(targetRaw, "").trim()
+      targetRaw = trailingControlNounRegex.replaceFirst(targetRaw, "").trim()
     }
     val q = normalizeLabel(targetRaw)
     if (q.length < 2) return null
 
-    val scored = elements.filter { it.enabled && it.label.isNotBlank() }.mapNotNull { el ->
-      val full = normalizeLabel(el.label)
-      val title = normalizeLabel(el.label.substringBefore(" \u00B7 "))
+    var bestEl: DiveElement? = null
+    var bestScore = 0
+    var runnerUpEl: DiveElement? = null
+    var runnerUpScore = 0
+
+    for (i in elements.indices) {
+      val el = elements[i]
+      if (!el.enabled || el.label.isBlank()) continue
+      val rawLabel = el.label
+      val full = normalizeLabel(rawLabel)
+      val sepIdx = rawLabel.indexOf(" \u00B7 ")
+      val title = if (sepIdx >= 0) normalizeLabel(rawLabel.substring(0, sepIdx)) else full
       val baseScore = when {
         title == q || full == q -> 120
-        title.startsWith(q) && q.length >= 3 -> 95
-        full.contains(q) && q.length >= 4 -> 72
+        q.length >= 3 && title.startsWith(q) -> 95
+        q.length >= 4 && full.contains(q) -> 72
         else -> 0
       }
-      if (baseScore == 0) null
-      else el to (baseScore + if (el.actionable) 20 else 0)
-    }.sortedByDescending { it.second }
+      if (baseScore == 0) continue
+      val score = baseScore + (if (el.actionable) 20 else 0)
+      if (score > bestScore) {
+        runnerUpEl = bestEl
+        runnerUpScore = bestScore
+        bestEl = el
+        bestScore = score
+      } else if (score > runnerUpScore) {
+        runnerUpEl = el
+        runnerUpScore = score
+      }
+    }
 
-    val best = scored.firstOrNull() ?: return null
-    val runnerUp = scored.getOrNull(1)
-    if (best.second < minAcceptScore) return null
-    if (runnerUp != null &&
-      best.second - runnerUp.second < minMargin &&
-      !best.first.label.equals(runnerUp.first.label, true)
+    val chosen = bestEl ?: return null
+    if (bestScore < minAcceptScore) return null
+    val second = runnerUpEl
+    if (second != null &&
+      bestScore - runnerUpScore < minMargin &&
+      !chosen.label.equals(second.label, ignoreCase = true)
     ) {
       return null
     }
-    return best.first
+    return chosen
   }
 
   /**
@@ -462,11 +504,7 @@ object InstantGrammar {
     clean = fillerPrefix.replaceFirst(clean, "").trim()
     if (clean.isEmpty() || compoundConnector.containsMatchIn(clean)) return 0
 
-    val normWords = clean.lowercase()
-      .replace("'", "")
-      .split(Regex("[^a-z0-9]+"))
-      .filter { it.isNotEmpty() }
-      .joinToString(" ")
+    val normWords = normalizeAsciiWordsFast(clean)
 
     when (normWords) {
       "home", "home button", "go home", "home screen", "go to home", "go to home screen",
@@ -503,8 +541,7 @@ object InstantGrammar {
       if (hasCompose) return 140
     }
 
-    val tapMatch = Regex("^(?:tap|click|press|select|choose|dabao|daba|chuno)(?:\\s+on)?\\s+(.+)$", RegexOption.IGNORE_CASE)
-      .matchEntire(clean)
+    val tapMatch = tapPrefixRegex.matchEntire(clean)
     if (tapMatch != null && elements.isNotEmpty()) {
       val hit = matchSingleVisibleElement(tapMatch.groupValues[1], elements, minAcceptScore = 120, minMargin = 20)
       if (hit != null) return 140
@@ -521,9 +558,40 @@ object InstantGrammar {
     return 0
   }
 
-  private fun normalizeLabel(raw: String): String =
-    raw.lowercase()
-      .replace(Regex("\\s*\\((?:on|off)\\)$"), "")
-      .replace(Regex("[^\\p{L}\\p{N}]+"), " ")
-      .trim()
+  /** Single-pass Unicode label normalizer (strips trailing `(on)`/`(off)` without Regex allocations). */
+  private fun normalizeLabel(raw: String): String {
+    if (raw.isEmpty()) return ""
+    var end = raw.length
+    while (end > 0 && raw[end - 1].isWhitespace()) end--
+    if (end >= 4 && raw[end - 1] == ')') {
+      if (end >= 4 && raw[end - 4] == '(' &&
+        (raw[end - 3] == 'o' || raw[end - 3] == 'O') &&
+        (raw[end - 2] == 'n' || raw[end - 2] == 'N')
+      ) {
+        end -= 4
+      } else if (end >= 5 && raw[end - 5] == '(' &&
+        (raw[end - 4] == 'o' || raw[end - 4] == 'O') &&
+        (raw[end - 3] == 'f' || raw[end - 3] == 'F') &&
+        (raw[end - 2] == 'f' || raw[end - 2] == 'F')
+      ) {
+        end -= 5
+      }
+      while (end > 0 && raw[end - 1].isWhitespace()) end--
+    }
+    if (end <= 0) return ""
+    val sb = StringBuilder(end)
+    var inToken = false
+    for (i in 0 until end) {
+      val ch = raw[i]
+      if (Character.isLetterOrDigit(ch)) {
+        sb.append(ch.lowercaseChar())
+        inToken = true
+      } else if (inToken) {
+        sb.append(' ')
+        inToken = false
+      }
+    }
+    if (sb.isNotEmpty() && sb[sb.length - 1] == ' ') sb.setLength(sb.length - 1)
+    return sb.toString()
+  }
 }

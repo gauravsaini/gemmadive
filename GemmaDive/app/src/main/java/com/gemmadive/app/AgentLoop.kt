@@ -568,6 +568,7 @@ class AgentLoop(
     var dismissed = false
     var completed = false
     suspend fun runInternal() {
+    IdleScreenPrefiller.cancelPending()
     val taskStartElapsed = SystemClock.elapsedRealtime()
     val (effective, seed) = TaskMemory.take(instruction)
     val perf = PerfAnalytics.begin(effective, queueWaitMs)
@@ -1556,29 +1557,51 @@ class AgentLoop(
             directTargets = directTargets,
             convEpoch = activeEngine.currentWorkEpoch,
           )
-          val textUser = buildUserPrompt(
-            effective = effective,
-            where = where,
-            directTargets = directTargets,
-            alreadyTapped = alreadyTapped,
-            note = textNote,
-            history = history,
-            focusedField = focusedField,
-            sendGoal = sendGoal,
-            hasScreenshot = false,
-            engramHint = decision.priorHint,
-            engramGate = decision.gate,
-            elements = laneBElements,
-            w = baseW,
-            h = baseH,
-            textLane = true,
-            installedAppsCsv = installedAppsForPrompt,
-            delta = textDelta,
-            permanenceNote = permanenceHit?.summary.orEmpty(),
+          val idleSys = if (history.isEmpty() && !textDelta.useDelta && permanenceHit == null) {
+            activeEngine.getIdlePrefilledSystemIfMatch(pkg, decision.context.screenHash)
+          } else null
+          val idleCoversTargets = idleSys != null && (
+            els.count { it.actionable } <= IdleScreenPrefiller.MAX_IDLE_CONTROLS ||
+              (directTargets.isNotEmpty() && directTargets.all { it.index in activeEngine.idlePrefilledIndices })
           )
+          val activeTextSys = if (idleCoversTargets && idleSys != null) idleSys else SYSTEM_TEXT_LANE
+          val textUser = if (idleCoversTargets) {
+            IdleScreenPrefiller.buildDeltaUserTurnForPrefilledScreen(
+              effective = effective,
+              directTargets = directTargets,
+              alreadyTapped = alreadyTapped,
+              engramHint = decision.priorHint,
+              engramGate = decision.gate,
+              focusedField = focusedField,
+              note = textNote,
+              installedAppsCsv = if (onHomeLauncherNow) "" else installedAppsForPrompt,
+            )
+          } else {
+            buildUserPrompt(
+              effective = effective,
+              where = where,
+              directTargets = directTargets,
+              alreadyTapped = alreadyTapped,
+              note = textNote,
+              history = history,
+              focusedField = focusedField,
+              sendGoal = sendGoal,
+              hasScreenshot = false,
+              engramHint = decision.priorHint,
+              engramGate = decision.gate,
+              elements = laneBElements,
+              w = baseW,
+              h = baseH,
+              textLane = true,
+              installedAppsCsv = installedAppsForPrompt,
+              delta = textDelta,
+              permanenceNote = permanenceHit?.summary.orEmpty(),
+            )
+          }
           calls++
           perf.mode = "hybrid"
-          log("\u2026asking model [text-lane ${(decision.gate * 100).toInt()}%, n=${if (textDelta.useDelta) "delta:" + textDelta.deltaElements.size else laneBElements.size}, maxTok=$laneBBudget] (call $calls)")
+          val laneBTag = if (idleCoversTargets) "idle-prefilled" else if (textDelta.useDelta) "delta:" + textDelta.deltaElements.size else laneBElements.size.toString()
+          log("\u2026asking model [text-lane ${(decision.gate * 100).toInt()}%, n=$laneBTag, maxTok=$laneBBudget] (call $calls)")
 
           val textParsed = mutableListOf<DiveAction>()
           var trust = 0
@@ -1587,7 +1610,7 @@ class AgentLoop(
           var firstTarget: DiveElement? = null
 
           val textReplyOk = try {
-            activeEngine.streamTurn(SYSTEM_TEXT_LANE, textUser, image = null, maxTokens = laneBBudget) { rawLine ->
+            activeEngine.streamTurn(activeTextSys, textUser, image = null, maxTokens = laneBBudget) { rawLine ->
               val pStart = SystemClock.elapsedRealtimeNanos()
               val act = ActionParser.parseLine(rawLine)
               perf.addParse(elapsedMs(pStart))

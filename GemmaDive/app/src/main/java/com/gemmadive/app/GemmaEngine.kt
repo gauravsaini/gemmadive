@@ -57,6 +57,10 @@ class GemmaEngine(context: Context, private val modelFile: File) {
   private var workSlot: Conversation? = null
   private var workSystem: String? = null
   private var workDirty: Boolean = false
+  @Volatile private var idlePrefilledPkg: String = ""
+  @Volatile private var idlePrefilledScreenHash: Long = 0L
+  @Volatile var idlePrefilledIndices: Set<Int> = emptySet()
+    private set
   private val workEpochCounter = AtomicLong(0L)
   private var activeTaskId: Long = 0
   private var taskSeq: Long = 0
@@ -120,7 +124,7 @@ class GemmaEngine(context: Context, private val modelFile: File) {
   suspend fun prewarm(system: String) {
     turnLock.withLock {
       val eng = engine ?: return@withLock
-      val isTextLane = system === SYSTEM_TEXT_LANE || system == SYSTEM_TEXT_LANE
+      val isTextLane = system === SYSTEM_TEXT_LANE || system == SYSTEM_TEXT_LANE || system.startsWith(SYSTEM_TEXT_LANE)
       if (!isTextLane) {
         ensureVisionPreface(eng, system)
       } else {
@@ -136,6 +140,55 @@ class GemmaEngine(context: Context, private val modelFile: File) {
     }
   }
 
+  /** Returns the prefilled system prompt if `workSlot` is clean and matches `(pkg, screenHash)`. */
+  fun getIdlePrefilledSystemIfMatch(pkg: String, screenHash: Long): String? {
+    if (screenHash == 0L || pkg.isEmpty()) return null
+    val cur = workSlot
+    val sys = workSystem
+    return if (cur != null && cur.isAlive && !workDirty && sys != null &&
+      idlePrefilledScreenHash == screenHash && idlePrefilledPkg == pkg.lowercase()
+    ) sys else null
+  }
+
+  /**
+   * Non-blocking idle-time screen prefill (`turnLock.tryLock()`): pre-populates `workSlot` with
+   * `SYSTEM_TEXT_LANE` + Top-14 controls while strictly preserving `<= 2` open GPU Conversations.
+   */
+  fun tryPrewarmIdleScreen(prepared: IdleScreenPrefiller.PreparedIdlePreface): Boolean {
+    if (!turnLock.tryLock()) return false
+    try {
+      if (VoiceBus.busy || CommandChainRunner.queuedCount() > 0) return false
+      val eng = engine ?: return false
+      val cur = workSlot
+      if (cur != null && cur.isAlive && !workDirty &&
+        idlePrefilledPkg == prepared.pkg &&
+        idlePrefilledScreenHash == prepared.screenHash &&
+        workSystem == prepared.systemPrompt
+      ) {
+        return true
+      }
+      closeWork()
+      workSlot = createConversation(eng, prepared.systemPrompt)
+      workSystem = prepared.systemPrompt
+      workDirty = false
+      idlePrefilledPkg = prepared.pkg
+      idlePrefilledScreenHash = prepared.screenHash
+      idlePrefilledIndices = prepared.includedIndices
+      workEpochCounter.incrementAndGet()
+      Log.i(
+        TAG,
+        "idle screen prefilled (${prepared.pkg}, controls=${prepared.includedIndices.size}, " +
+          "tokens=${try { workSlot?.getTokenCount() } catch (_: Exception) { -1 }})"
+      )
+      return true
+    } catch (e: Exception) {
+      Log.w(TAG, "idle screen prefill skipped: ${e.message}")
+      return false
+    } finally {
+      turnLock.unlock()
+    }
+  }
+
   /**
    * Pre-clone the Vision KV `workSlot` while `takeScreenshot()` is in flight on Lane C
    * so GPU prompt prefill starts immediately once the Set-of-Mark JPEG arrives.
@@ -146,7 +199,7 @@ class GemmaEngine(context: Context, private val modelFile: File) {
       val cur = workSlot
       if (cur != null && cur.isAlive && workSystem == system) return@withLock
       closeWork()
-      val isTextLane = system === SYSTEM_TEXT_LANE || system == SYSTEM_TEXT_LANE
+      val isTextLane = system === SYSTEM_TEXT_LANE || system == SYSTEM_TEXT_LANE || system.startsWith(SYSTEM_TEXT_LANE)
       workSlot = if (isTextLane) {
         createConversation(eng, system)
       } else {
@@ -213,7 +266,7 @@ class GemmaEngine(context: Context, private val modelFile: File) {
     if (imageBytes != null) contents.add(Content.ImageBytes(imageBytes))
     contents.add(Content.Text(text))
 
-    val isTextLane = system === SYSTEM_TEXT_LANE || system == SYSTEM_TEXT_LANE
+    val isTextLane = system === SYSTEM_TEXT_LANE || system == SYSTEM_TEXT_LANE || system.startsWith(SYSTEM_TEXT_LANE)
     var overflowRetries = 0
     while (true) {
       var conv = workSlot
@@ -239,6 +292,9 @@ class GemmaEngine(context: Context, private val modelFile: File) {
       }
       val before = try { conv.getTokenCount() } catch (_: Exception) { -1 }
       workDirty = true
+      idlePrefilledPkg = ""
+      idlePrefilledScreenHash = 0L
+      idlePrefilledIndices = emptySet()
       var emittedAnyLine = false
       try {
         val inferStart = SystemClock.elapsedRealtimeNanos()
@@ -506,6 +562,9 @@ class GemmaEngine(context: Context, private val modelFile: File) {
   }
 
   private fun closeWork() {
+    idlePrefilledPkg = ""
+    idlePrefilledScreenHash = 0L
+    idlePrefilledIndices = emptySet()
     val conv = workSlot ?: return
     workSlot = null
     workSystem = null
