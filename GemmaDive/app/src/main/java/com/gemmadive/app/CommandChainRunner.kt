@@ -453,21 +453,26 @@ object CommandChainRunner {
     rawCommand: String,
     snapshot: SpeculativeSnapshot?,
   ): Long {
-    if (!canEarlyDispatch(rawCommand)) return DEFAULT_PARTIAL_PAUSE_MS
+    val trimmed = rawCommand.trim()
+    if (trimmed.length < 2) return DEFAULT_PARTIAL_PAUSE_MS
     val els = snapshot?.elements.orEmpty()
     val focused = snapshot?.focused
     val onHome = ControlService.isHomeLauncherPackage(snapshot?.pkg)
-    if (InstantGrammar.previewConfidenceScore(rawCommand, els, focused, isOnHomeLauncher = onHome) >= PARTIAL_MATCH_MIN_SCORE) {
+    val earlyOk = canEarlyDispatch(trimmed)
+    if (earlyOk &&
+      InstantGrammar.previewConfidenceScore(trimmed, els, focused, isOnHomeLauncher = onHome) >= PARTIAL_MATCH_MIN_SCORE
+    ) {
       return FAST_PARTIAL_PAUSE_MS
     }
-    if (snapshot != null && els.isNotEmpty() &&
+    val hasNonAscii = trimmed.any { it.code > 127 }
+    if ((earlyOk || hasNonAscii) && snapshot != null && els.isNotEmpty() &&
       UiEngram.hasHighConfidencePartialHit(
         pkg = snapshot.pkg,
         elements = els,
         focusedField = focused,
         screenW = snapshot.screenW,
         screenH = snapshot.screenH,
-        instruction = rawCommand,
+        instruction = trimmed,
         precomputedScreenHash = snapshot.screenHash,
       )
     ) {

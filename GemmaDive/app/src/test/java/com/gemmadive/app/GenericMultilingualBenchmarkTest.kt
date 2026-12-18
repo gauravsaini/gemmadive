@@ -294,5 +294,59 @@ class GenericMultilingualBenchmarkTest {
       assertEquals("Expected 0-GPU Lane A REFLEX on 2nd visit for '$cmd'", EngramLane.REFLEX, dec.lane)
       assertEquals("Expected exact action for '$cmd'", expectedAction, dec.action)
     }
+
+    // 4. v1.3.0: Screen-independent global Reflex works even when called from a completely different app/screen!
+    val otherAppPkg = "org.fossify.notes"
+    for ((cmd, expectedAction) in multilingualPairs) {
+      val dec = UiEngram.route(
+        pkg = otherAppPkg,
+        elements = unseenMultilingualScreen,
+        focusedField = null,
+        directTargets = emptyList(),
+        screenW = w,
+        screenH = h,
+        prevActions = emptyList(),
+        instruction = cmd,
+        isWebBrowser = false,
+      )
+      assertEquals("Expected cross-screen 0-GPU REFLEX for '$cmd'", EngramLane.REFLEX, dec.lane)
+      assertEquals("Expected exact cross-screen action for '$cmd'", expectedAction, dec.action)
+    }
+
+    // 5. v1.3.0: Issue 1 guard — global KIND_OPEN_APP never hijacks when an actionable direct target is visible!
+    val visibleTab = listOf(
+      DiveElement(index = 5, kind = "ViewGroup", label = "Settings", cx = 1040, cy = 2860, clickable = true),
+    )
+    val guarded = UiEngram.route(
+      pkg = otherAppPkg,
+      elements = unseenMultilingualScreen,
+      focusedField = null,
+      directTargets = visibleTab,
+      screenW = w,
+      screenH = h,
+      prevActions = emptyList(),
+      instruction = "\u0938\u0947\u091F\u093F\u0902\u0917\u094D\u0938 \u0916\u094B\u0932\u094B",
+      isWebBrowser = false,
+    )
+    assertFalse("Visible actionable control must block global open_app hijack", guarded.action is DiveAction.OpenApp)
+
+    // 6. v1.3.0: Learned multilingual Reflex commands get 180 ms fast partial speech dispatch!
+    val crossAppSnap = SpeculativeSnapshot(
+      pkg = otherAppPkg,
+      windowToken = "win_notes_1",
+      elements = unseenMultilingualScreen,
+      focused = null,
+      screenHash = UiEngram.canonicalScreenHash(otherAppPkg, unseenMultilingualScreen, w, h),
+      screenW = w,
+      screenH = h,
+      capturedAtMs = fakeNow,
+    )
+    assertEquals(
+      CommandChainRunner.FAST_PARTIAL_PAUSE_MS,
+      CommandChainRunner.computePartialPauseMs(
+        rawCommand = "\u0938\u0947\u091F\u093F\u0902\u0917\u094D\u0938 \u0916\u094B\u0932\u094B",
+        snapshot = crossAppSnap,
+      ),
+    )
   }
 }

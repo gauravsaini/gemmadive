@@ -54,10 +54,9 @@ The user may speak in ANY language or script. Always emit action keywords in Eng
 Once the last requested send, post, or reply succeeds, emit done immediately. Do not type the same content again.
 Emit every action you can decide from this screen, in order, then stop. Ignore any system status overlays at the top of the screen."""
 
-internal const val SYSTEM_TEXT_LANE = """You operate an Android phone from the listed Accessibility controls and installed app names (no screenshot).
-Reply with ONE short action line (or up to 2 ordered lines), nothing else:
-tap <number> | tap_text "<label>" | type "<text>" | copy [number|otp|link|email|phone] | paste [number] | clear [number] | replace [number] "<text>" | long_press <number> | share ["<app>"] | search "<query>" | open_app "<app>" | enter | back | recents | home | swipe <up|down|left|right> | done "<few words>"
-Rules: the user may speak in ANY language or script. Always emit action keywords in English, and for open_app "<app>" always pick the exact matching app name from Installed apps (in the device UI language). Prefer open_app "<app>" to launch an app, home/back/recents for OS navigation, and tap <number> for visible controls. Stay inside the current app for in-app tabs and chat names. Only emit type "<text>" when the instruction specifies exact words or a name. Emit confirm "<what>" before sending/paying/deleting. Once done, emit done immediately."""
+internal const val SYSTEM_TEXT_LANE = """Control an Android phone from listed controls and Installed apps. Reply with ONE action line only:
+tap <n> | type "<text>" | copy [n|otp|link|email|phone] | paste [n] | clear [n] | replace [n] "<text>" | search "<q>" | open_app "<app>" | home | back | recents | enter | swipe <up|down|left|right> | done "<ok>"
+Use home to return to Home Screen, back to go back, open_app "<app>" to launch an app from Installed apps (exact device UI name). Any spoken language/script is valid; always output English keywords. Stay in-app for visible tabs/chats."""
 
 /**
  * Unified UI-Engram + Freefall AgentLoop:
@@ -308,13 +307,16 @@ class AgentLoop(
       append("UI-Engram memory hint (${(engramGate * 100).toInt()}%): $engramHint \u2014 prefer this if it advances the instruction.\n")
     }
     if (note.isNotEmpty()) append("$note\n")
-    if (history.isEmpty()) append("Steps already taken: none\n")
-    else {
-      append("Steps already taken:\n")
-      val historyCap = if (clearTextLane) 4 else 24
-      val shown = if (history.size > historyCap) history.takeLast(historyCap) else history
-      if (shown.size < history.size) append("\u2026 ${history.size - shown.size} earlier steps omitted\n")
-      shown.forEach { append("$it\n") }
+    val ultraCompactText = textLane && history.isEmpty() && focusedField == null && installedAppsCsv.isNotEmpty()
+    if (!ultraCompactText) {
+      if (history.isEmpty()) append("Steps already taken: none\n")
+      else {
+        append("Steps already taken:\n")
+        val historyCap = if (clearTextLane) 4 else 24
+        val shown = if (history.size > historyCap) history.takeLast(historyCap) else history
+        if (shown.size < history.size) append("\u2026 ${history.size - shown.size} earlier steps omitted\n")
+        shown.forEach { append("$it\n") }
+      }
     }
     if (focusedField != null) {
       val fv = focusedField.value
@@ -333,12 +335,14 @@ class AgentLoop(
         )
       }
     }
-    if (textLane) {
-      append("Note: fast text-only turn (no screenshot needed); use tap <number>, type, or enter from the listed controls.\n")
-    } else if (!hasScreenshot) {
-      append("Note: no screenshot for this screen (secure window). Work from the element list only; prefer tap <number> or tap_text with exact labels.\n")
+    if (!ultraCompactText) {
+      if (textLane) {
+        append("Note: fast text-only turn (no screenshot needed); use tap <number>, type, or enter from the listed controls.\n")
+      } else if (!hasScreenshot) {
+        append("Note: no screenshot for this screen (secure window). Work from the element list only; prefer tap <number> or tap_text with exact labels.\n")
+      }
+      append("Screen: ${effW}x${effCropH}px, positions 0-1000 across and down\n")
     }
-    append("Screen: ${effW}x${effCropH}px, positions 0-1000 across and down\n")
     append(renderListing(elements, directTargets, effW, h, cropTop = cropTop, cropHeight = effCropH))
   }
 

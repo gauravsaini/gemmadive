@@ -34,6 +34,7 @@ data class EngramContext(
   val ngram1: Long,
   val ngram2: Long,
   val ngram3: Long,
+  val globalFp: Long = 0L,
 )
 
 data class EngramDecision(
@@ -86,6 +87,8 @@ object UiEngram {
     longArrayOf(6364136223846793005L, 1442695040888963407L, -5435081209227447693L, 2862933555777941757L),
     longArrayOf(-7766419124234389259L, 3935559000370003845L, -2270495763042885877L, 7046029288634856825L),
   )
+
+  private const val GLOBAL_COMMAND_SALT = -3170147964102348909L
 
   private const val KIND_NONE: Byte = 0
   private const val KIND_TAP_CHROME: Byte = 1
@@ -227,6 +230,7 @@ object UiEngram {
     val prev2 = if (prevActions.size >= 2) canonicalHistoryToken(prevActions[prevActions.size - 2]) else "none"
     val (verb, slot) = extractVerbAndSlot(instruction)
     val stripped = stripSlotPayload(instruction, slot)
+    val normStripped = stripped.trim()
     val qVec = embedTextRms("$verb $stripped")
     // For non-English/unclassified verbs ("act"), mix the Unicode instruction stem so distinct
     // multilingual commands on the same screen (e.g. Spanish/Hindi/Arabic/Japanese) never collide.
@@ -234,6 +238,10 @@ object UiEngram {
     val h1 = mix64(strHash64(normPkg) xor (screenHash * -7046029254386353131L) xor verbKey)
     val h2 = mix64(h1 xor (strHash64(prev1) * 3935559000370003845L))
     val h3 = mix64(h2 xor (strHash64(prev2) * -4417276706812531889L))
+    val gFp = if (normStripped.isNotEmpty()) {
+      val h = mix64(GLOBAL_COMMAND_SALT xor strHash64(normStripped))
+      if (h == 0L) 4L else h
+    } else 0L
     return EngramContext(
       pkg = normPkg,
       screenHash = screenHash,
@@ -245,6 +253,7 @@ object UiEngram {
       ngram1 = if (h1 == 0L) 1L else h1,
       ngram2 = if (h2 == 0L) 2L else h2,
       ngram3 = if (h3 == 0L) 3L else h3,
+      globalFp = gFp,
     )
   }
 
@@ -304,6 +313,12 @@ object UiEngram {
         if (headerFps[slotIdx] == fp && headerOrders[slotIdx].toInt() == order) return true
       }
     }
+    if (ctx.globalFp != 0L) {
+      for (head in HEAD_MODS.indices) {
+        val slotIdx = slotIndex(ctx.globalFp, 1, head)
+        if (headerFps[slotIdx] == ctx.globalFp && headerOrders[slotIdx].toInt() == 1) return true
+      }
+    }
     return false
   }
 
@@ -354,10 +369,15 @@ object UiEngram {
     val ctx = buildContext(pkg, elements, screenW, screenH, prevActions, instruction, precomputedScreenHash)
     val buf = mmap ?: return EngramDecision(EngramLane.VISION_VLM, 0f, ctx)
     if (elements.isEmpty()) return EngramDecision(EngramLane.VISION_VLM, 0f, ctx)
+    val probes = if (ctx.globalFp != 0L) {
+      listOf(3 to ctx.ngram3, 2 to ctx.ngram2, 1 to ctx.ngram1, 1 to ctx.globalFp)
+    } else {
+      listOf(3 to ctx.ngram3, 2 to ctx.ngram2, 1 to ctx.ngram1)
+    }
     return probeCandidates(
       buf = buf,
       ctx = ctx,
-      ngrams = listOf(3 to ctx.ngram3, 2 to ctx.ngram2, 1 to ctx.ngram1),
+      ngrams = probes,
       elements = elements,
       focusedField = focusedField,
       directTargets = directTargets,
@@ -507,7 +527,11 @@ object UiEngram {
       val headAgreement = (group.headVotes.toFloat() / HEAD_MODS.size.toFloat()).coerceIn(0.25f, 1f)
       val baseReliability = (rec.hits.toFloat() / (rec.hits.toFloat() + 2.0f * rec.failures.toFloat() + 0.30f))
         .coerceIn(0f, 1f)
-      val reliability = if (exactSecondVisitChrome || exactSecondVisitUniversal) max(baseReliability, 0.90f) else baseReliability
+      val reliability = when {
+        exactSecondVisitUniversal -> max(baseReliability, 0.94f)
+        exactSecondVisitChrome -> max(baseReliability, 0.90f)
+        else -> baseReliability
+      }
       val orderBoost = when (rec.order) {
         3 -> 1.08f
         2 -> 1.03f
@@ -690,7 +714,12 @@ object UiEngram {
     }
 
     val qKey = quantizeVec(ctx.queryVec)
-    val orders = listOf(1 to ctx.ngram1, 2 to ctx.ngram2, 3 to ctx.ngram3)
+    val isGlobalAction = actionKind == KIND_OPEN_APP || actionKind == KIND_HOME || actionKind == KIND_RECENTS
+    val orders = if (isGlobalAction && ctx.globalFp != 0L) {
+      listOf(1 to ctx.ngram1, 2 to ctx.ngram2, 3 to ctx.ngram3, 1 to ctx.globalFp)
+    } else {
+      listOf(1 to ctx.ngram1, 2 to ctx.ngram2, 3 to ctx.ngram3)
+    }
     var wroteAny = false
 
     synchronized(lock) {
@@ -905,6 +934,8 @@ object UiEngram {
         hint = "back",
       )
       KIND_OPEN_APP -> {
+        // Issue 1: Current screen always wins over external app launch if a matching control is visible.
+        if (directTargets.any { it.actionable && it.enabled }) return null
         val appName = rec.selectorLabel.trim()
         if (appName.isEmpty()) return null
         LiveResolution(
