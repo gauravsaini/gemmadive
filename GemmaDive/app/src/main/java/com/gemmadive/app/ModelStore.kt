@@ -211,6 +211,7 @@ object ModelStore {
 
       try {
         loaded.prewarm(SYSTEM)
+        loaded.prewarm(SYSTEM_TEXT_LANE)
       } catch (e: Exception) {
         Log.w(TAG, "prewarm failed: ${e.message}")
       }

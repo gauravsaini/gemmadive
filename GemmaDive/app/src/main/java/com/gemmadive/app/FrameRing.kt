@@ -78,14 +78,16 @@ object FrameRing {
     val out = ByteArray(THUMB_W * THUMB_H)
     val w = max(1, bmp.width)
     val h = max(1, bmp.height)
+    val rowBuf = IntArray(w)
     var idx = 0
     for (ty in 0 until THUMB_H) {
       val sy = ((ty * h) + h / 2) / THUMB_H
       val y = sy.coerceIn(0, h - 1)
+      bmp.getPixels(rowBuf, 0, w, 0, y, w, 1)
       for (tx in 0 until THUMB_W) {
         val sx = ((tx * w) + w / 2) / THUMB_W
         val x = sx.coerceIn(0, w - 1)
-        val px = bmp.getPixel(x, y)
+        val px = rowBuf[x]
         val r = (px shr 16) and 0xFF
         val g = (px shr 8) and 0xFF
         val b = px and 0xFF

@@ -23,6 +23,7 @@ private const val TAG = "VoiceService"
 private const val WATCH_MS = 5_000L
 private const val STALE_MS = 15_000L
 private const val EARLY_PAUSE_MS = 560L
+private const val FAST_EARLY_PAUSE_MS = 180L
 
 enum class VoiceState { OFF, WAITING_MODEL, LISTENING, RESTARTING, WORKING }
 
@@ -114,6 +115,8 @@ class VoiceService : Service() {
 
   @Volatile private var latestPartials: List<String> = emptyList()
   @Volatile private var latestPartialAt = 0L
+  @Volatile private var latestPartialTopNorm = ""
+  @Volatile private var latestScheduledPauseMs = EARLY_PAUSE_MS
   @Volatile private var earlyDispatchedNorm = ""
   @Volatile private var partialCaptureEpoch = 0L
 
@@ -131,6 +134,8 @@ class VoiceService : Service() {
       earlyHandler.removeCallbacksAndMessages(null)
       latestPartials = emptyList()
       latestPartialAt = 0L
+      latestPartialTopNorm = ""
+      latestScheduledPauseMs = EARLY_PAUSE_MS
       earlyDispatchedNorm = ""
     }
     VoiceBus.onTaskStateChanged = { busy -> handleBusyChange(busy) }
@@ -152,10 +157,8 @@ class VoiceService : Service() {
     startForegroundCompat()
     when (intent?.action) {
       ACTION_VOICE_COMMAND -> {
-        if (!modelReady()) {
-          Log.i(TAG, "external command ignored (model not ready)")
-          updateNotification()
-          return START_STICKY
+        if (!modelReady() && !ModelStore.loading && !ModelStore.switching) {
+          ModelStore.ensure(this)
         }
         intent.getStringExtra(EXTRA_TEXT)?.takeIf { it.isNotBlank() }?.let { cmd ->
           Log.i(TAG, "external command: $cmd")
@@ -347,6 +350,8 @@ class VoiceService : Service() {
     earlyHandler.removeCallbacksAndMessages(null)
     latestPartials = emptyList()
     latestPartialAt = 0L
+    latestPartialTopNorm = ""
+    latestScheduledPauseMs = EARLY_PAUSE_MS
     earlyDispatchedNorm = ""
 
     val reuse = reuseNext && recognizer != null
@@ -518,9 +523,22 @@ class VoiceService : Service() {
         UiEngram.prefetchAsync()
         ControlService.instance?.prefetchSpeculativeAsync()
       }
-      earlyHandler.removeCallbacks(earlyPauseCheck)
       if (earlyDispatchedNorm.isEmpty()) {
-        earlyHandler.postDelayed(earlyPauseCheck, EARLY_PAUSE_MS)
+        val topNorm = CommandChainRunner.normalizePhrase(partials.first())
+        val previewCmd = CommandChainRunner.previewSpokenCommand(this@VoiceService, partials)
+        val warmSnap = SpeculativeTreeCache.peekLatestFresh()
+        val targetPauseMs = if (previewCmd != null) {
+          CommandChainRunner.computePartialPauseMs(previewCmd, warmSnap)
+        } else {
+          EARLY_PAUSE_MS
+        }
+        // Only reset the silence countdown when partial words actually changed or upgraded to 180ms!
+        if (topNorm != latestPartialTopNorm || targetPauseMs < latestScheduledPauseMs) {
+          latestPartialTopNorm = topNorm
+          latestScheduledPauseMs = targetPauseMs
+          earlyHandler.removeCallbacks(earlyPauseCheck)
+          earlyHandler.postDelayed(earlyPauseCheck, targetPauseMs)
+        }
       }
     }
 
@@ -544,6 +562,8 @@ class VoiceService : Service() {
         .orEmpty()
       val earlyNorm = earlyDispatchedNorm
       latestPartials = emptyList()
+      latestPartialTopNorm = ""
+      latestScheduledPauseMs = EARLY_PAUSE_MS
       earlyDispatchedNorm = ""
       errStreak = 0
 
@@ -583,6 +603,8 @@ class VoiceService : Service() {
       val partialAge = SystemClock.elapsedRealtime() - latestPartialAt
       val earlyNorm = earlyDispatchedNorm
       latestPartials = emptyList()
+      latestPartialTopNorm = ""
+      latestScheduledPauseMs = EARLY_PAUSE_MS
       earlyDispatchedNorm = ""
       if (earlyNorm.isEmpty() && rescued.isNotEmpty() && partialAge in 0..2_500L) {
         Log.i(TAG, "rescuing partial transcript on error=$error: ${rescued.first()}")

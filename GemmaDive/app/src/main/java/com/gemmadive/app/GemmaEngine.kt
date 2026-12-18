@@ -39,8 +39,10 @@ class GemmaEngine(context: Context, private val modelFile: File) {
   private var warmTokenLimit = if (contextTokens >= 8192) 6000 else 2800
   private var engine: Engine? = null
   private val turnLock = Mutex()
-  private var prefaceSlot: Conversation? = null
-  private var prefaceSystem: String? = null
+  private var visionPrefaceSlot: Conversation? = null
+  private var visionPrefaceSystem: String? = null
+  private var textPrefaceSlot: Conversation? = null
+  private var textPrefaceSystem: String? = null
   private var workSlot: Conversation? = null
   private var workSystem: String? = null
   private var activeTaskId: Long = 0
@@ -101,16 +103,25 @@ class GemmaEngine(context: Context, private val modelFile: File) {
     }
   }
 
-  suspend fun beginTask(): Long = turnLock.withLock {
-    closeWork()
-    activeTaskId = ++taskSeq
-    val preface = prefaceSlot
-    val system = prefaceSystem
-    val eng = engine
-    if (preface != null && system != null && eng != null && preface.isAlive) {
+  /**
+   * Pre-clone the matching KV `workSlot` (e.g. while `takeScreenshot()` is in flight on Lane C)
+   * so GPU prompt prefill starts immediately once the Set-of-Mark JPEG arrives.
+   */
+  suspend fun prepareWorkSlot(system: String) {
+    turnLock.withLock {
+      val eng = engine ?: return@withLock
+      val preface = ensurePreface(eng, system)
+      val cur = workSlot
+      if (cur != null && cur.isAlive && workSystem == system) return@withLock
+      closeWork()
       workSlot = cloneOrCreate(eng, preface, system)
       workSystem = system
     }
+  }
+
+  suspend fun beginTask(): Long = turnLock.withLock {
+    closeWork()
+    activeTaskId = ++taskSeq
     activeTaskId
   }
 
@@ -356,15 +367,28 @@ class GemmaEngine(context: Context, private val modelFile: File) {
   }
 
   private fun ensurePreface(eng: Engine, system: String): Conversation {
-    val current = prefaceSlot
-    if (current != null && current.isAlive && prefaceSystem == system) return current
+    val isTextLane = system === SYSTEM_TEXT_LANE || system == SYSTEM_TEXT_LANE
+    if (isTextLane) {
+      val current = textPrefaceSlot
+      if (current != null && current.isAlive && textPrefaceSystem == system) return current
+      try { current?.close() } catch (_: Exception) {}
+      textPrefaceSlot = null
+      textPrefaceSystem = null
+      val conv = createConversation(eng, system)
+      textPrefaceSlot = conv
+      textPrefaceSystem = system
+      Log.i(TAG, "textPrefaceSlot warm (${try { conv.getTokenCount() } catch (_: Exception) { -1 }} tokens)")
+      return conv
+    }
+    val current = visionPrefaceSlot
+    if (current != null && current.isAlive && visionPrefaceSystem == system) return current
     try { current?.close() } catch (_: Exception) {}
-    prefaceSlot = null
-    prefaceSystem = null
+    visionPrefaceSlot = null
+    visionPrefaceSystem = null
     val conv = createConversation(eng, system)
-    prefaceSlot = conv
-    prefaceSystem = system
-    Log.i(TAG, "preface cache slot warm (${try { conv.getTokenCount() } catch (_: Exception) { -1 }} tokens)")
+    visionPrefaceSlot = conv
+    visionPrefaceSystem = system
+    Log.i(TAG, "visionPrefaceSlot warm (${try { conv.getTokenCount() } catch (_: Exception) { -1 }} tokens)")
     return conv
   }
 
@@ -414,9 +438,12 @@ class GemmaEngine(context: Context, private val modelFile: File) {
   fun close() {
     cancelActiveTurn()
     closeWork()
-    try { prefaceSlot?.close() } catch (_: Exception) {}
-    prefaceSlot = null
-    prefaceSystem = null
+    try { visionPrefaceSlot?.close() } catch (_: Exception) {}
+    visionPrefaceSlot = null
+    visionPrefaceSystem = null
+    try { textPrefaceSlot?.close() } catch (_: Exception) {}
+    textPrefaceSlot = null
+    textPrefaceSystem = null
     try { engine?.close() } catch (_: Exception) {}
     engine = null
   }

@@ -232,6 +232,66 @@ object CommandChainRunner {
     return SpokenRoute.Accepted(chosen, viaWakeWord = false)
   }
 
+  const val FAST_PARTIAL_PAUSE_MS = 180L
+  const val DEFAULT_PARTIAL_PAUSE_MS = 560L
+  const val PARTIAL_MATCH_MIN_SCORE = 120
+
+  /**
+   * Side-effect-free partial-speech command preview: resolves wake-word or open-chain candidate
+   * without opening/closing the chain window or triggering stopAll() mid-syllable.
+   */
+  fun previewSpokenCommand(context: Context, candidates: List<String>): String? {
+    val cleanCandidates = candidates.map { it.trim() }.filter { it.isNotEmpty() }
+    if (cleanCandidates.isEmpty()) return null
+
+    val wakeMatched = cleanCandidates.mapNotNull { heard ->
+      WakeWord.match(context, heard)?.let { heard to it }
+    }.maxByOrNull { it.second.score }
+    if (wakeMatched != null) {
+      val cmd = wakeMatched.second.command.trim()
+      if (cmd.isEmpty()) return null
+      val norm = normalizePhrase(cmd)
+      return if (norm in sleepPhrases) null else cmd
+    }
+
+    if (!isChainWindowOpen()) return null
+    val primaryNorm = normalizePhrase(cleanCandidates.first())
+    if (primaryNorm in sleepPhrases) return null
+    val justWoke = SystemClock.elapsedRealtime() <= justWokeUntilElapsed
+    return cleanCandidates.firstOrNull { isLikelyChainedCommand(it, justWoke) }
+  }
+
+  /**
+   * Shortens unchanged-partial speech silence wait from 560ms down to 180ms when a complete
+   * phrase (`canEarlyDispatch`) clearly matches one visible button (score >= 120) or an L1
+   * high-confidence UI-Engram Reflex route against the warm screen cache.
+   */
+  fun computePartialPauseMs(
+    rawCommand: String,
+    snapshot: SpeculativeSnapshot?,
+  ): Long {
+    if (!canEarlyDispatch(rawCommand)) return DEFAULT_PARTIAL_PAUSE_MS
+    val els = snapshot?.elements.orEmpty()
+    val focused = snapshot?.focused
+    if (InstantGrammar.previewConfidenceScore(rawCommand, els, focused) >= PARTIAL_MATCH_MIN_SCORE) {
+      return FAST_PARTIAL_PAUSE_MS
+    }
+    if (snapshot != null && els.isNotEmpty() &&
+      UiEngram.hasHighConfidencePartialHit(
+        pkg = snapshot.pkg,
+        elements = els,
+        focusedField = focused,
+        screenW = snapshot.screenW,
+        screenH = snapshot.screenH,
+        instruction = rawCommand,
+        precomputedScreenHash = snapshot.screenHash,
+      )
+    ) {
+      return FAST_PARTIAL_PAUSE_MS
+    }
+    return DEFAULT_PARTIAL_PAUSE_MS
+  }
+
   /** True when a partial utterance is safe for Freefall-style early pause dispatch. */
   fun canEarlyDispatch(rawCommand: String): Boolean {
     val norm = normalizePhrase(rawCommand)
@@ -324,9 +384,8 @@ object CommandChainRunner {
 
     val ready = ModelStore.engine != null &&
       ModelStore.loadedModel?.key == ModelStore.selectedModel(app).key
-    if (!ready) {
-      emitLog("model loading \u2014 wait until ready")
-      return
+    if (!ready && !ModelStore.loading && !ModelStore.switching) {
+      ModelStore.ensure(app)
     }
     if (ControlService.instance == null) {
       emitLog("heard: $instruction")
@@ -378,7 +437,7 @@ object CommandChainRunner {
     val isTier0NavPreempt = localCmd == AgentLoop.Companion.LocalCmd.Home ||
       localCmd == AgentLoop.Companion.LocalCmd.Back ||
       localCmd == AgentLoop.Companion.LocalCmd.Recents
-    val preempt = TaskMemory.isCorrection(instruction) || isTier0NavPreempt
+    val isExplicitCorrection = TaskMemory.isCorrection(instruction)
     var position = 0
     var needWorker = false
     var jobToCancel: Job? = null
@@ -386,6 +445,9 @@ object CommandChainRunner {
 
     synchronized(lock) {
       val running = workerJob?.isActive == true
+      // Preempt a lone running VLM task on Home/Back/Recents, but preserve FIFO order when
+      // multiple chained commands are already queued ahead in a multi-step sequence.
+      val preempt = isExplicitCorrection || (isTier0NavPreempt && queueState.size() == 0)
       if (preempt && running) {
         val (cleared, nextEpoch) = queueState.preemptWith(QueuedCommand(instruction, now))
         epochCounter.set(nextEpoch)

@@ -1,8 +1,13 @@
 package com.gemmadive.app
 
+import android.graphics.Bitmap
 import android.os.SystemClock
 import android.util.Log
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 
@@ -223,8 +228,12 @@ class AgentLoop(
     directTargets: List<DiveElement>,
     w: Int,
     h: Int,
+    cropTop: Int = 0,
+    cropHeight: Int = h,
   ): String {
     if (elements.isEmpty()) return "Elements: none"
+    val effW = w.coerceAtLeast(1)
+    val effCropH = cropHeight.takeIf { it > 0 } ?: h.coerceAtLeast(1)
     return "Elements:\n" + elements.joinToString("\n") { el ->
       val idTag = if (el.identifier.isNotEmpty() && !el.label.equals(el.identifier, true)) {
         " [${el.identifier}]"
@@ -237,7 +246,9 @@ class AgentLoop(
       }
       val stateTag = if (!el.enabled) " [disabled]" else ""
       val matchTag = if (directTargets.any { it.index == el.index }) " [matches instruction]" else ""
-      "${el.index} ${el.kind} \"${el.label}\"$idTag at ${el.cx * 1000 / w},${el.cy * 1000 / h}$valTag$roleTag$stateTag$matchTag"
+      val nx = (el.cx * 1000 / effW).coerceIn(0, 1000)
+      val ny = (((el.cy - cropTop).coerceIn(0, effCropH)) * 1000 / effCropH).coerceIn(0, 1000)
+      "${el.index} ${el.kind} \"${el.label}\"$idTag at $nx,$ny$valTag$roleTag$stateTag$matchTag"
     }
   }
 
@@ -257,13 +268,20 @@ class AgentLoop(
     w: Int,
     h: Int,
     textLane: Boolean,
+    cropTop: Int = 0,
+    cropHeight: Int = h,
   ): String = buildString {
+    val effW = w.coerceAtLeast(1)
+    val effCropH = cropHeight.takeIf { it > 0 } ?: h.coerceAtLeast(1)
+    val clearTextLane = textLane && (directTargets.isNotEmpty() || engramGate >= UiEngram.GATE_CLEAR_TEXT_LANE)
     append("Instruction: $effective\n")
     append("You are in: $where\n")
     if (directTargets.isNotEmpty()) {
       append("Direct visible target: ")
       directTargets.take(3).forEach {
-        append("#${it.index} \"${it.label}\" at ${it.cx * 1000 / w},${it.cy * 1000 / h} ")
+        val nx = (it.cx * 1000 / effW).coerceIn(0, 1000)
+        val ny = (((it.cy - cropTop).coerceIn(0, effCropH)) * 1000 / effCropH).coerceIn(0, 1000)
+        append("#${it.index} \"${it.label}\" at $nx,$ny ")
       }
       append("\u2014 emit tap ${directTargets.first().index} directly; do not open search first.\n")
     } else if (alreadyTapped.isNotEmpty()) {
@@ -276,7 +294,8 @@ class AgentLoop(
     if (history.isEmpty()) append("Steps already taken: none\n")
     else {
       append("Steps already taken:\n")
-      val shown = if (history.size > 24) history.takeLast(24) else history
+      val historyCap = if (clearTextLane) 4 else 24
+      val shown = if (history.size > historyCap) history.takeLast(historyCap) else history
       if (shown.size < history.size) append("\u2026 ${history.size - shown.size} earlier steps omitted\n")
       shown.forEach { append("$it\n") }
     }
@@ -302,8 +321,8 @@ class AgentLoop(
     } else if (!hasScreenshot) {
       append("Note: no screenshot for this screen (secure window). Work from the element list only; prefer tap <number> or tap_text with exact labels.\n")
     }
-    append("Screen: ${w}x${h}px, positions 0-1000 across and down\n")
-    append(renderListing(elements, directTargets, w, h))
+    append("Screen: ${effW}x${effCropH}px, positions 0-1000 across and down\n")
+    append(renderListing(elements, directTargets, effW, h, cropTop = cropTop, cropHeight = effCropH))
   }
 
   @Volatile var stopped = false
@@ -613,6 +632,8 @@ class AgentLoop(
       var repeats = 0
       var note = ""
       var prevUiSig: String? = null
+      var somCropTop = 0
+      var somCropHeight = 0
 
       suspend fun executeSingleAction(
         a: DiveAction,
@@ -716,9 +737,25 @@ class AgentLoop(
               StepOutcome(ok, ok, finished, nextTrust, target)
             }
             is DiveAction.TapPoint -> {
-              val near = control.elementNear(els, a.x, a.y, tol = 100)
+              val effCropH = somCropHeight.takeIf { it > 0 } ?: h
+              val near = control.elementNear(
+                els = els,
+                x = a.x,
+                y = a.y,
+                tol = 100,
+                cropTop = somCropTop,
+                cropHeight = effCropH,
+              )
               tapRisky(near)?.let { warnRiskyGo(it, history) }
-              val ok = control.tap((a.x * w / 1000).toFloat(), (a.y * h / 1000).toFloat())
+              val (tapX, tapY) = ControlService.unprojectSomPoint(
+                normX = a.x,
+                normY = a.y,
+                fullW = w,
+                fullH = h,
+                cropTop = somCropTop,
+                cropHeight = effCropH,
+              )
+              val ok = control.tap(tapX, tapY)
               actions++
               history.add("tap_xy ${a.x.toInt()},${a.y.toInt()} -> ${if (ok) "ok" else "failed"}")
               if (!ok) failedHere.add(key)
@@ -915,28 +952,89 @@ class AgentLoop(
           }
         }
 
-        val where = try { control.foregroundLabel() } catch (_: Exception) { "unknown" }
+        somCropTop = 0
+        somCropHeight = baseH
         val pkg = control.foregroundPackage().orEmpty()
-        val isBrowser = pkg.isNotEmpty() && control.handlesWebLinks(pkg)
-        val directTargets = visibleInstructionTargets(effective, els, alreadyTapped)
         val batchBeforeSig = control.uiSignature()
         val failedHere = failedByScreen.getOrPut(batchBeforeSig) { mutableSetOf() }
 
-        val routeStartNs = SystemClock.elapsedRealtimeNanos()
-        val decision = UiEngram.route(
+        // Wave 2 #6: Probe L1 header index in ~15us; on an L1 miss, start `takeScreenshot()`
+        // immediately in parallel while CPU resolves targets, labels, and Vision KV slot.
+        val l1CheckStartNs = SystemClock.elapsedRealtimeNanos()
+        val hasL1Candidate = UiEngram.hasAnyL1Hit(
           pkg = pkg,
           elements = els,
-          focusedField = focusedField,
-          directTargets = directTargets,
           screenW = baseW,
           screenH = baseH,
           prevActions = history,
           instruction = effective,
-          isWebBrowser = isBrowser,
           precomputedScreenHash = obs.precomputedScreenHash ?: 0L,
-          labeledClickableCount = obs.labeledClickableCount,
         )
-        perf.addEngramRouteUs((SystemClock.elapsedRealtimeNanos() - routeStartNs) / 1_000.0)
+        val l1CheckElapsedNs = SystemClock.elapsedRealtimeNanos() - l1CheckStartNs
+
+        var where = "unknown"
+        var isBrowser = false
+        var directTargets: List<DiveElement> = emptyList()
+        var decision: EngramDecision
+        var overlappedShotFrame: ControlService.CapturedSomFrame? = null
+
+        if (!hasL1Candidate) {
+          val shotOverlapStart = SystemClock.elapsedRealtimeNanos()
+          overlappedShotFrame = coroutineScope {
+            val rawShotJob: Deferred<Bitmap?> = async(Dispatchers.IO) {
+              control.captureRawFrame(batchBeforeSig)
+            }
+            val kvPrepJob = async(Dispatchers.IO) {
+              try { activeEngine.prepareWorkSlot(SYSTEM) } catch (_: Exception) {}
+            }
+            where = try { control.foregroundLabel() } catch (_: Exception) { "unknown" }
+            isBrowser = pkg.isNotEmpty() && control.handlesWebLinks(pkg)
+            directTargets = visibleInstructionTargets(effective, els, alreadyTapped)
+            val routeStartNs = SystemClock.elapsedRealtimeNanos()
+            decision = UiEngram.route(
+              pkg = pkg,
+              elements = els,
+              focusedField = focusedField,
+              directTargets = directTargets,
+              screenW = baseW,
+              screenH = baseH,
+              prevActions = history,
+              instruction = effective,
+              isWebBrowser = isBrowser,
+              precomputedScreenHash = obs.precomputedScreenHash ?: 0L,
+              labeledClickableCount = obs.labeledClickableCount,
+            )
+            perf.addEngramRouteUs(
+              (l1CheckElapsedNs + (SystemClock.elapsedRealtimeNanos() - routeStartNs)) / 1_000.0
+            )
+            val raw = rawShotJob.await()
+            kvPrepJob.await()
+            if (raw != null) control.annotateWithViewport(raw, els)
+            else ControlService.CapturedSomFrame(null, ControlService.computeSomViewport(baseW, baseH, els))
+          }
+          perf.addObserve(elapsedMs(shotOverlapStart))
+        } else {
+          where = try { control.foregroundLabel() } catch (_: Exception) { "unknown" }
+          isBrowser = pkg.isNotEmpty() && control.handlesWebLinks(pkg)
+          directTargets = visibleInstructionTargets(effective, els, alreadyTapped)
+          val routeStartNs = SystemClock.elapsedRealtimeNanos()
+          decision = UiEngram.route(
+            pkg = pkg,
+            elements = els,
+            focusedField = focusedField,
+            directTargets = directTargets,
+            screenW = baseW,
+            screenH = baseH,
+            prevActions = history,
+            instruction = effective,
+            isWebBrowser = isBrowser,
+            precomputedScreenHash = obs.precomputedScreenHash ?: 0L,
+            labeledClickableCount = obs.labeledClickableCount,
+          )
+          perf.addEngramRouteUs(
+            (l1CheckElapsedNs + (SystemClock.elapsedRealtimeNanos() - routeStartNs)) / 1_000.0
+          )
+        }
 
         // ---------------- LANE A: UI-ENGRAM REFLEX + MULTI-STEP MACRO-CHAIN BURST (0 GPU) ----------------
         if (decision.lane == EngramLane.REFLEX &&
@@ -1084,6 +1182,13 @@ class AgentLoop(
         ) {
           val textNote = note
           note = ""
+          val laneBElements = decision.prunedElements.ifEmpty { els }
+          val laneBBudget = laneBMaxTokens(
+            hasDirectTarget = directTargets.isNotEmpty(),
+            engramGate = decision.gate,
+            payloadSlot = decision.context.payloadSlot,
+            hasSendGoal = sendGoal != null,
+          )
           val textUser = buildUserPrompt(
             effective = effective,
             where = where,
@@ -1096,14 +1201,14 @@ class AgentLoop(
             hasScreenshot = false,
             engramHint = decision.priorHint,
             engramGate = decision.gate,
-            elements = decision.prunedElements.ifEmpty { els },
+            elements = laneBElements,
             w = baseW,
             h = baseH,
             textLane = true,
           )
           calls++
           perf.mode = "hybrid"
-          log("\u2026asking model [text-lane ${(decision.gate * 100).toInt()}%] (call $calls)")
+          log("\u2026asking model [text-lane ${(decision.gate * 100).toInt()}%, n=${laneBElements.size}, maxTok=$laneBBudget] (call $calls)")
 
           val textParsed = mutableListOf<DiveAction>()
           var trust = 0
@@ -1112,7 +1217,7 @@ class AgentLoop(
           var firstTarget: DiveElement? = null
 
           val textReplyOk = try {
-            activeEngine.streamTurn(SYSTEM_TEXT_LANE, textUser, image = null, maxTokens = 48) { rawLine ->
+            activeEngine.streamTurn(SYSTEM_TEXT_LANE, textUser, image = null, maxTokens = laneBBudget) { rawLine ->
               val pStart = SystemClock.elapsedRealtimeNanos()
               val act = ActionParser.parseLine(rawLine)
               perf.addParse(elapsedMs(pStart))
@@ -1209,33 +1314,100 @@ class AgentLoop(
           log("text-lane made no UI progress \u2014 escalating to vision")
         }
 
-        // ---------------- LANE C: 720p SET-OF-MARK VISION VLM + WRITE-BACK ----------------
-        val shotStart = SystemClock.elapsedRealtimeNanos()
-        val shot = control.captureAnnotated(els)
-        perf.addObserve(elapsedMs(shotStart))
-        // Keep `els` and `tap_xy` in native screen space (`baseW x baseH`) while `shot` is 720p!
+        // ---------------- LANE C: OVERLAPPED 576p/720p CROPPED SET-OF-MARK VISION VLM ----------------
         val w = baseW
         val h = baseH
-
         val curNote = note
         note = ""
-        val user = buildUserPrompt(
-          effective = effective,
-          where = where,
-          directTargets = directTargets,
-          alreadyTapped = alreadyTapped,
-          note = curNote,
-          history = history,
-          focusedField = focusedField,
-          sendGoal = sendGoal,
-          hasScreenshot = shot != null,
-          engramHint = decision.priorHint,
-          engramGate = decision.gate,
-          elements = els,
-          w = w,
-          h = h,
-          textLane = false,
-        )
+
+        val somFrame: ControlService.CapturedSomFrame
+        val user: String
+        if (overlappedShotFrame != null) {
+          somFrame = overlappedShotFrame
+          val shot = somFrame.bitmap
+          somCropTop = if (shot != null) somFrame.viewport.cropTop else 0
+          somCropHeight = if (shot != null) somFrame.viewport.cropHeight else h
+          user = buildUserPrompt(
+            effective = effective,
+            where = where,
+            directTargets = directTargets,
+            alreadyTapped = alreadyTapped,
+            note = curNote,
+            history = history,
+            focusedField = focusedField,
+            sendGoal = sendGoal,
+            hasScreenshot = shot != null,
+            engramHint = decision.priorHint,
+            engramGate = decision.gate,
+            elements = els,
+            w = w,
+            h = h,
+            textLane = false,
+            cropTop = somCropTop,
+            cropHeight = somCropHeight,
+          )
+        } else {
+          val shotStart = SystemClock.elapsedRealtimeNanos()
+          val expectedVp = ControlService.computeSomViewport(w, h, els)
+          var builtPrompt = ""
+          somFrame = coroutineScope {
+            val rawShotJob: Deferred<Bitmap?> = async(Dispatchers.IO) {
+              control.captureRawFrame(batchBeforeSig)
+            }
+            val kvPrepJob = async(Dispatchers.IO) {
+              try { activeEngine.prepareWorkSlot(SYSTEM) } catch (_: Exception) {}
+            }
+            builtPrompt = buildUserPrompt(
+              effective = effective,
+              where = where,
+              directTargets = directTargets,
+              alreadyTapped = alreadyTapped,
+              note = curNote,
+              history = history,
+              focusedField = focusedField,
+              sendGoal = sendGoal,
+              hasScreenshot = true,
+              engramHint = decision.priorHint,
+              engramGate = decision.gate,
+              elements = els,
+              w = w,
+              h = h,
+              textLane = false,
+              cropTop = expectedVp.cropTop,
+              cropHeight = expectedVp.cropHeight,
+            )
+            val raw = rawShotJob.await()
+            kvPrepJob.await()
+            if (raw != null) control.annotateWithViewport(raw, els)
+            else ControlService.CapturedSomFrame(null, expectedVp)
+          }
+          perf.addObserve(elapsedMs(shotStart))
+          val shot = somFrame.bitmap
+          somCropTop = if (shot != null) somFrame.viewport.cropTop else 0
+          somCropHeight = if (shot != null) somFrame.viewport.cropHeight else h
+          user = if (shot != null) {
+            builtPrompt
+          } else {
+            buildUserPrompt(
+              effective = effective,
+              where = where,
+              directTargets = directTargets,
+              alreadyTapped = alreadyTapped,
+              note = curNote,
+              history = history,
+              focusedField = focusedField,
+              sendGoal = sendGoal,
+              hasScreenshot = false,
+              engramHint = decision.priorHint,
+              engramGate = decision.gate,
+              elements = els,
+              w = w,
+              h = h,
+              textLane = false,
+            )
+          }
+        }
+        val shot = somFrame.bitmap
         Log.d(TAG, "user: " + user.replace('\n', ' ').take(240))
         calls++
         log("\u2026asking model [vision stream] (call $calls)")
@@ -1455,6 +1627,28 @@ class AgentLoop(
   }
 
   companion object {
+    const val LANE_B_FAST_MAX_TOKENS = 16
+    const val LANE_B_DEFAULT_MAX_TOKENS = 48
+
+    /**
+     * Cap output budget to 16 tokens on clear Lane B turns (`directTarget` or `alpha >= 0.55`),
+     * keeping 48 tokens when typing longer slot payloads or emitting `confirm` + `send` pairs.
+     */
+    fun laneBMaxTokens(
+      hasDirectTarget: Boolean,
+      engramGate: Float,
+      payloadSlot: String,
+      hasSendGoal: Boolean,
+    ): Int {
+      val clearTarget = hasDirectTarget || engramGate >= UiEngram.GATE_CLEAR_TEXT_LANE
+      val multiTokenPayload = payloadSlot.length > 16 || hasSendGoal
+      return if (clearTarget && !multiTokenPayload) {
+        LANE_B_FAST_MAX_TOKENS
+      } else {
+        LANE_B_DEFAULT_MAX_TOKENS
+      }
+    }
+
     enum class LocalCmd { None, Stop, Home, Back, Recents, ScrollDown, ScrollUp, ScrollToBottom, ScrollToTop }
     private val filler = setOf("please", "ok", "okay", "now", "just", "um", "uh")
 

@@ -245,6 +245,102 @@ object InstantGrammar {
     return null
   }
 
+  /**
+   * Read-only partial-speech confidence probe (0 = ambiguous/miss, >= 120 = single clear button or
+   * deterministic Tier 0 primitive). Used by `VoiceService.onPartialResults` to shorten the
+   * unchanged-partial silence wait from 560ms down to 180ms without mutating repeat state.
+   */
+  fun previewConfidenceScore(
+    utterance: String,
+    elements: List<DiveElement>,
+    focusedField: DiveElement?,
+  ): Int {
+    var clean = utterance.trim().trimEnd('.', '!', '?').trim()
+    clean = fillerPrefix.replaceFirst(clean, "").trim()
+    if (clean.isEmpty() || compoundConnector.containsMatchIn(clean)) return 0
+
+    val normWords = clean.lowercase()
+      .replace("'", "")
+      .split(Regex("[^a-z0-9]+"))
+      .filter { it.isNotEmpty() }
+      .joinToString(" ")
+
+    when (normWords) {
+      "home", "home button", "go home", "home screen", "go to home", "go to home screen",
+      "back", "back button", "go back", "navigate back", "peeche", "wapas",
+      "recents", "recents button", "recent apps", "open recents", "show recents",
+      "click recents", "tap recents", "app switcher", "switch apps", "overview",
+      "scroll down", "swipe up", "page down", "neeche scroll karo",
+      "scroll up", "swipe down", "page up", "upar scroll karo",
+      "scroll to bottom", "scroll to the bottom", "scroll to the bottom of the page",
+      "scroll to bottom of page", "scroll to the bottom of page", "scroll all the way down",
+      "go to bottom", "go to the bottom", "go to the bottom of the page", "sabse neeche",
+      "scroll to top", "scroll to the top", "scroll to the top of the page",
+      "scroll to top of page", "scroll to the top of page", "scroll all the way up",
+      "go to top", "go to the top", "go to the top of the page", "sabse upar",
+      "swipe left", "swipe right", "press enter", "hit enter", "press return", "submit" ->
+        return 140
+    }
+
+    if (normWords in setOf("again", "do it again", "repeat", "one more time", "phir se", "ek baar aur",
+        "a little more", "little more", "bit more", "a bit more", "thoda aur", "aur neeche")
+    ) {
+      val prev = lastRepeatable
+      if (prev != null && clockMs() - prev.atElapsed <= REPEAT_WINDOW_MS) return 135
+    }
+
+    if (bareComposePattern.matches(normWords) && elements.isNotEmpty()) {
+      val hasCompose = elements.any { el ->
+        el.enabled && !el.editable && el.actionable &&
+          composeControlPattern.matches(normalizeLabel(el.label.substringBefore(" \u00B7 ")))
+      }
+      if (hasCompose) return 140
+    }
+
+    val tapMatch = Regex("^(?:tap|click|press|select|choose|dabao|daba|chuno)(?:\\s+on)?\\s+(.+)$", RegexOption.IGNORE_CASE)
+      .matchEntire(clean)
+    if (tapMatch != null && elements.isNotEmpty()) {
+      var targetRaw = tapMatch.groupValues[1].trim().trim('"', '\'', '\u201c', '\u201d')
+        .replace(Regex("^(?:the\\s+|a\\s+|an\\s+)", RegexOption.IGNORE_CASE), "")
+        .trim()
+      val trailingFiller = Regex(
+        "\\s+(?:menu|button|btn|option|tab|row|item|control|icon|link|tile|card|switch|toggle|settings|setting|entry)$",
+        RegexOption.IGNORE_CASE,
+      )
+      var prevLen = -1
+      while (targetRaw.length != prevLen && targetRaw.contains(' ')) {
+        prevLen = targetRaw.length
+        targetRaw = trailingFiller.replaceFirst(targetRaw, "").trim()
+      }
+      val q = normalizeLabel(targetRaw)
+      if (q.length >= 2) {
+        val scored = elements.filter { it.enabled && it.label.isNotBlank() }.mapNotNull { el ->
+          val full = normalizeLabel(el.label)
+          val title = normalizeLabel(el.label.substringBefore(" \u00B7 "))
+          val baseScore = when {
+            title == q || full == q -> 120
+            title.startsWith(q) && q.length >= 3 -> 95
+            full.contains(q) && q.length >= 4 -> 72
+            else -> 0
+          }
+          if (baseScore == 0) null
+          else el to (baseScore + if (el.actionable) 20 else 0)
+        }.sortedByDescending { it.second }
+
+        val best = scored.firstOrNull()
+        val runnerUp = scored.getOrNull(1)
+        if (best != null && best.second >= 120 &&
+          (runnerUp == null || best.second - runnerUp.second >= 20 ||
+            best.first.label.equals(runnerUp.first.label, true))
+        ) {
+          return best.second
+        }
+      }
+    }
+
+    return 0
+  }
+
   private fun normalizeLabel(raw: String): String =
     raw.lowercase()
       .replace(Regex("\\s*\\((?:on|off)\\)$"), "")

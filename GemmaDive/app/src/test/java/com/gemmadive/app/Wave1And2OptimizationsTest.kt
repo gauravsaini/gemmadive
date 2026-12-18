@@ -2,6 +2,7 @@ package com.gemmadive.app
 
 import java.io.File
 import java.nio.file.Files
+import kotlin.math.abs
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -250,5 +251,176 @@ class Wave1And2OptimizationsTest {
       isWebBrowser = false,
     )
     assertEquals(EngramLane.TEXT_LLM, secondVisitPartial.lane)
+  }
+
+  @Test
+  fun wave2_4_partialSpeechShortensPauseTo180msOnClearButtonOrL1ReflexHit() {
+    val pkg = "com.android.settings"
+    val w = 1440
+    val h = 3120
+    val els = listOf(
+      DiveElement(
+        index = 1,
+        kind = "ImageButton",
+        label = "Search settings",
+        cx = 1320,
+        cy = 180,
+        clickable = true,
+        identifier = "search_action_bar",
+      ),
+      DiveElement(
+        index = 2,
+        kind = "ViewGroup",
+        label = "Connections",
+        cx = 540,
+        cy = 480,
+        clickable = true,
+        identifier = "connections_row",
+      ),
+      DiveElement(
+        index = 3,
+        kind = "ViewGroup",
+        label = "Connected devices",
+        cx = 540,
+        cy = 680,
+        clickable = true,
+        identifier = "connected_devices_row",
+      ),
+    )
+    val hash = UiEngram.canonicalScreenHash(pkg, els, w, h)
+    val snap = SpeculativeSnapshot(
+      pkg = pkg,
+      windowToken = "$pkg|1",
+      elements = els,
+      focused = null,
+      screenHash = hash,
+      screenW = w,
+      screenH = h,
+      capturedAtMs = fakeNow,
+    )
+
+    // Clear single-button Tier 0 match (score 140 >= 120) -> 180ms fast silence pause!
+    assertTrue(InstantGrammar.previewConfidenceScore("tap Connections", els, null) >= 120)
+    assertEquals(180L, CommandChainRunner.computePartialPauseMs("tap Connections", snap))
+    assertEquals(180L, CommandChainRunner.computePartialPauseMs("go back", snap))
+
+    // Unfinished tail word -> must stay at 560ms default pause
+    assertEquals(560L, CommandChainRunner.computePartialPauseMs("tap the", snap))
+    assertEquals(560L, CommandChainRunner.computePartialPauseMs("search for", snap))
+
+    // Ambiguous partial prefix ("tap Connect" matches both Connections & Connected devices at 115 < 120) -> 560ms
+    assertEquals(0, InstantGrammar.previewConfidenceScore("tap Connect", els, null))
+    assertEquals(560L, CommandChainRunner.computePartialPauseMs("tap Connect", snap))
+
+    // L1 Engram Reflex hit ("search for \"bluetooth\"" after 1 exact-chrome hit) -> 180ms fast pause!
+    val ctx = UiEngram.buildContext(pkg, els, w, h, emptyList(), "search for \"wifi\"", hash)
+    UiEngram.recordTransition(ctx, DiveAction.Tap(1), els[0], emptyList(), w, h, 999L)
+    assertEquals(180L, CommandChainRunner.computePartialPauseMs("search for \"bluetooth\"", snap))
+  }
+
+  @Test
+  fun wave2_5_clearLaneBTrimsPromptToTop8ControlsAnd16TokenBudgetSafely() {
+    val pkg = "com.example.densesettings"
+    val w = 1440
+    val h = 3120
+    val denseElements = (1..24).map { i ->
+      DiveElement(
+        index = i,
+        kind = "ViewGroup",
+        label = if (i == 19) "Advanced privacy" else "Menu row $i",
+        cx = 540,
+        cy = 200 + i * 100,
+        clickable = true,
+        identifier = "", // label-only so 1 hit stays in Lane B TEXT_LLM with alpha >= 0.55
+      )
+    }
+
+    val ctx = UiEngram.buildContext(pkg, denseElements, w, h, emptyList(), "open advanced privacy")
+    UiEngram.recordTransition(ctx, DiveAction.Tap(19), denseElements[18], emptyList(), w, h, 888L)
+
+    val decision = UiEngram.route(
+      pkg = pkg,
+      elements = denseElements,
+      focusedField = null,
+      directTargets = emptyList(),
+      screenW = w,
+      screenH = h,
+      prevActions = emptyList(),
+      instruction = "open advanced privacy",
+      isWebBrowser = false,
+    )
+    assertEquals(EngramLane.TEXT_LLM, decision.lane)
+    assertTrue("Expected gate >= 0.55 for clear Lane B, got ${decision.gate}", decision.gate >= 0.55f)
+    assertEquals(8, decision.prunedElements.size)
+    assertTrue(decision.prunedElements.any { it.index == 19 })
+
+    // Clear tap/menu turn -> 16-token fast cap; long typed payload or sendGoal -> safe 48-token cap
+    assertEquals(16, AgentLoop.laneBMaxTokens(hasDirectTarget = false, engramGate = 0.68f, payloadSlot = "", hasSendGoal = false))
+    assertEquals(16, AgentLoop.laneBMaxTokens(hasDirectTarget = true, engramGate = 0.42f, payloadSlot = "", hasSendGoal = false))
+    assertEquals(48, AgentLoop.laneBMaxTokens(hasDirectTarget = true, engramGate = 0.72f, payloadSlot = "hi this is a multi word automated message", hasSendGoal = false))
+    assertEquals(48, AgentLoop.laneBMaxTokens(hasDirectTarget = false, engramGate = 0.72f, payloadSlot = "ok", hasSendGoal = true))
+    assertEquals(48, AgentLoop.laneBMaxTokens(hasDirectTarget = false, engramGate = 0.45f, payloadSlot = "", hasSendGoal = false))
+  }
+
+  @Test
+  fun wave2_6_somViewportCropsDeadStatusNavMarginsStepsDownTo576pAndUnprojectsTapXy() {
+    val w = 1440
+    val h = 3120
+    val standardControls = (1..12).map { i ->
+      val cy = 320 + i * 180
+      DiveElement(
+        index = i,
+        kind = "Button",
+        label = "Control $i",
+        cx = 720,
+        cy = cy,
+        left = 120,
+        top = cy - 48,
+        right = 1320,
+        bottom = cy + 48,
+        clickable = true,
+      )
+    }
+
+    val vp = ControlService.computeSomViewport(w, h, standardControls)
+    assertTrue("Expected top status bar crop > 0, got ${vp.cropTop}", vp.cropTop > 0)
+    assertTrue("Expected cropped height < 3120, got ${vp.cropHeight}", vp.cropHeight < h)
+    assertEquals(576, vp.dstW)
+    assertTrue(
+      "Expected >38% pixel reduction vs 720x1560, got ${vp.dstW}x${vp.dstH}",
+      vp.dstW * vp.dstH < 720 * 1560 * 62 / 100,
+    )
+
+    // Verify tap_xy unprojection maps normalized cropped coordinates back to exact native pixel center
+    val target = standardControls[5]
+    val normX = target.cx * 1000.0 / w
+    val normY = (target.cy - vp.cropTop) * 1000.0 / vp.cropHeight
+    val (px, py) = ControlService.unprojectSomPoint(normX, normY, w, h, vp.cropTop, vp.cropHeight)
+    assertTrue("Expected unprojected X within 2px, got $px vs ${target.cx}", abs(px - target.cx) <= 2f)
+    assertTrue("Expected unprojected Y within 2px, got $py vs ${target.cy}", abs(py - target.cy) <= 2f)
+
+    // Actionable button near very top edge (top = 24px) must NOT have its badge clipped!
+    val topEdgeBtn = standardControls.first().copy(top = 24, cy = 60, bottom = 96)
+    val vpTopEdge = ControlService.computeSomViewport(w, h, listOf(topEdgeBtn))
+    assertEquals(0, vpTopEdge.cropTop)
+
+    // Dense screen (> 28 actionable controls) keeps full 720p short edge so badges stay legible
+    val denseControls = (1..34).map { i ->
+      val cy = 240 + i * 75
+      DiveElement(
+        index = i,
+        kind = "Button",
+        label = "Item $i",
+        cx = 720,
+        cy = cy,
+        left = 100,
+        top = cy - 30,
+        right = 1340,
+        bottom = cy + 30,
+        clickable = true,
+      )
+    }
+    val vpDense = ControlService.computeSomViewport(w, h, denseControls)
+    assertEquals(720, vpDense.dstW)
   }
 }

@@ -233,8 +233,9 @@ class ControlService : AccessibilityService() {
    * Capture and store a warm post-settle screen snapshot so the next chained command,
    * macro step, or postHash computation reads the settled window in ~0.1ms.
    */
-  private fun cacheSettledWindowSnapshot(): SpeculativeSnapshot? {
+  private fun cacheSettledWindowSnapshot(expectedEpoch: Long = -1L): SpeculativeSnapshot? {
     return try {
+      if (expectedEpoch >= 0L && SpeculativeTreeCache.currentEpoch != expectedEpoch) return null
       val tok = quickWindowToken()
       if (tok.isEmpty()) return null
       val pkg = tok.substringBefore('|')
@@ -242,6 +243,7 @@ class ControlService : AccessibilityService() {
       val h = screenHeight
       val els = collectElements()
       if (els.isEmpty()) return null
+      if (expectedEpoch >= 0L && SpeculativeTreeCache.currentEpoch != expectedEpoch) return null
       val focused = focusedEditable()
       if (quickWindowToken() != tok) return null
       val hash = UiEngram.canonicalScreenHash(pkg, els, w, h)
@@ -257,11 +259,25 @@ class ControlService : AccessibilityService() {
         fromSettled = true,
         labeledClickableCount = countLabeledClickableControls(els),
       )
-      SpeculativeTreeCache.storeSettled(snap)
-      snap
+      val stored = if (expectedEpoch >= 0L) {
+        SpeculativeTreeCache.storeSettledIfEpochMatches(expectedEpoch, snap)
+      } else {
+        SpeculativeTreeCache.storeSettled(snap)
+      }
+      if (stored) snap else null
     } catch (_: Exception) {
       null
     }
+  }
+
+  /** Warm the settled screen snapshot asynchronously on `prefetchExecutor` (0ms added to settle_ms). */
+  private fun prefetchSettledWindowAsync() {
+    val epoch = SpeculativeTreeCache.currentEpoch
+    try {
+      prefetchExecutor.execute {
+        cacheSettledWindowSnapshot(expectedEpoch = epoch)
+      }
+    } catch (_: Exception) {}
   }
 
   /**
@@ -391,16 +407,31 @@ class ControlService : AccessibilityService() {
   /** Fast CPU-only accessibility tree observation (~5ms, zero screenshot) for UI-Engram lanes A/B & InstantGrammar. */
   fun treeSnapshot(): List<DiveElement> = collectElements()
 
-  /** Capture screenshot via FrameRing 96x60 ChangeGate and draw Set-of-Mark yellow badges matching `els`. */
-  suspend fun captureAnnotated(els: List<DiveElement>): Bitmap? {
+  data class SomViewport(
+    val cropTop: Int,
+    val cropHeight: Int,
+    val dstW: Int,
+    val dstH: Int,
+  )
+
+  data class CapturedSomFrame(
+    val bitmap: Bitmap?,
+    val viewport: SomViewport,
+  )
+
+  /**
+   * Capture raw unannotated frame via FrameRing 96x60 ChangeGate. Safe to launch in parallel
+   * on an `UiEngram` L1/route miss while CPU builds prompts and clones the Vision KV slot.
+   */
+  suspend fun captureRawFrame(knownSig: String? = null): Bitmap? {
     touchIndicator?.setHiddenForCapture(true)
     statusPill?.setHiddenForCapture(true)
     try {
-      val sig = uiSignature()
+      val sig = knownSig?.takeIf { it.isNotEmpty() } ?: uiSignature()
       FrameRing.reuseIfFresh(sig)?.let { cached ->
         lastShotW = cached.width
         lastShotH = cached.height
-        return annotate(cached, els)
+        return cached
       }
       var bmp = takeShot()
       if (bmp == null && lastShotFailureCode == 3) {
@@ -413,11 +444,24 @@ class ControlService : AccessibilityService() {
         FrameRing.pushAndClone(bmp, sig)
         PerfAnalytics.current()?.setVisualDiff(FrameRing.lastVisualDiffPct)
       }
-      return bmp?.let { annotate(it, els) }
+      return bmp
     } finally {
       touchIndicator?.setHiddenForCapture(false)
       statusPill?.setHiddenForCapture(false)
     }
+  }
+
+  /** Crop dead status/nav margins, downscale to 576p/720p, and draw crisp Set-of-Mark badges. */
+  fun annotateWithViewport(raw: Bitmap, els: List<DiveElement>): CapturedSomFrame {
+    val vp = computeSomViewport(raw.width, raw.height, els)
+    val annotated = annotate(raw, els, vp)
+    return CapturedSomFrame(annotated, vp)
+  }
+
+  /** Capture screenshot via FrameRing 96x60 ChangeGate and draw Set-of-Mark yellow badges matching `els`. */
+  suspend fun captureAnnotated(els: List<DiveElement>): Bitmap? {
+    val raw = captureRawFrame() ?: return null
+    return annotateWithViewport(raw, els).bitmap
   }
 
   suspend fun snapshot(): Pair<Bitmap?, List<DiveElement>> {
@@ -483,13 +527,18 @@ class ControlService : AccessibilityService() {
     return true
   }
 
+  private val appLabelCache = java.util.concurrent.ConcurrentHashMap<String, String>()
+
   fun foregroundLabel(): String {
     val root = rootInActiveWindow ?: return "unknown"
     val pkg = root.packageName?.toString() ?: return "unknown"
-    return try {
+    appLabelCache[pkg]?.let { return it }
+    val resolved = try {
       val pm = packageManager
       pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)).toString()
     } catch (_: Exception) { pkg }
+    if (resolved.isNotBlank()) appLabelCache[pkg] = resolved
+    return resolved
   }
 
   private val actionableKinds = setOf(
@@ -715,22 +764,31 @@ class ControlService : AccessibilityService() {
    * Scales high-DPI native captures (e.g. 1440x3120 -> 720x1560) BEFORE drawing crisp
    * cyan boxes and yellow numbered badges so badge digits remain sharp without downscale blur.
    */
-  private fun annotate(source: Bitmap, els: List<DiveElement>): Bitmap {
+  private fun annotate(
+    source: Bitmap,
+    els: List<DiveElement>,
+    viewport: SomViewport = computeSomViewport(source.width, source.height, els),
+  ): Bitmap {
     val srcW = source.width.coerceAtLeast(1)
     val srcH = source.height.coerceAtLeast(1)
-    val (dstW, dstH) = computeSomDimensions(srcW, srcH, SOM_MAX_SHORT_EDGE)
+    val cropTop = viewport.cropTop.coerceIn(0, (srcH - 1).coerceAtLeast(0))
+    val cropH = viewport.cropHeight.coerceIn(1, srcH - cropTop)
+    val dstW = viewport.dstW.coerceAtLeast(1)
+    val dstH = viewport.dstH.coerceAtLeast(1)
     val copy = try {
-      if (dstW != srcW || dstH != srcH) {
-        val scaled = Bitmap.createScaledBitmap(source, dstW, dstH, true)
-        if (scaled.isMutable && scaled.config == Bitmap.Config.ARGB_8888) {
-          scaled
-        } else {
-          val mutable = scaled.copy(Bitmap.Config.ARGB_8888, true)
-          if (scaled !== source) try { scaled.recycle() } catch (_: Exception) {}
-          mutable
-        }
-      } else {
+      if (cropTop == 0 && cropH == srcH && dstW == srcW && dstH == srcH) {
         source.copy(Bitmap.Config.ARGB_8888, true)
+      } else {
+        val target = Bitmap.createBitmap(dstW, dstH, Bitmap.Config.ARGB_8888)
+        val scaleCanvas = Canvas(target)
+        val filterPaint = Paint(Paint.FILTER_BITMAP_FLAG)
+        scaleCanvas.drawBitmap(
+          source,
+          Rect(0, cropTop, srcW, cropTop + cropH),
+          Rect(0, 0, dstW, dstH),
+          filterPaint,
+        )
+        target
       }
     } catch (_: Exception) {
       null
@@ -739,7 +797,7 @@ class ControlService : AccessibilityService() {
       try { source.recycle() } catch (_: Exception) {}
     }
     val sx = dstW.toFloat() / srcW.toFloat()
-    val sy = dstH.toFloat() / srcH.toFloat()
+    val sy = dstH.toFloat() / cropH.toFloat()
     val canvas = Canvas(copy)
     val outline = Paint(Paint.ANTI_ALIAS_FLAG).apply {
       style = Paint.Style.STROKE
@@ -765,9 +823,9 @@ class ControlService : AccessibilityService() {
     for (el in els) {
       if (!el.actionable) continue
       val l = (el.left * sx).coerceIn(0f, (dstW - 1).toFloat())
-      val t = (el.top * sy).coerceIn(0f, (dstH - 1).toFloat())
+      val t = ((el.top - cropTop) * sy).coerceIn(0f, (dstH - 1).toFloat())
       val r = (el.right * sx).coerceIn(0f, dstW.toFloat())
-      val b = (el.bottom * sy).coerceIn(0f, dstH.toFloat())
+      val b = ((el.bottom - cropTop) * sy).coerceIn(0f, dstH.toFloat())
       canvas.drawRect(l, t, r, b, outline)
       val label = el.index.toString()
       val badgeWidth = numberPaint.measureText(label) + 11f
@@ -1226,8 +1284,8 @@ class ControlService : AccessibilityService() {
         stable = 0
       }
     }
-    cacheSettledWindowSnapshot()
     PerfAnalytics.addSettle((System.currentTimeMillis() - started).toDouble())
+    prefetchSettledWindowAsync()
   }
 
   private val linkHandlerCache = mutableMapOf<String, Boolean>()
@@ -1285,11 +1343,19 @@ class ControlService : AccessibilityService() {
     return clickElement(el)
   }
 
-  fun elementNear(els: List<DiveElement>, x: Double, y: Double, tol: Int = 80): DiveElement? {
+  fun elementNear(
+    els: List<DiveElement>,
+    x: Double,
+    y: Double,
+    tol: Int = 80,
+    cropTop: Int = 0,
+    cropHeight: Int = 0,
+  ): DiveElement? {
     val sw = lastShotW.takeIf { it > 0 } ?: screenWidth
     val sh = lastShotH.takeIf { it > 0 } ?: screenHeight
-    val px = x * sw / 1000.0
-    val py = y * sh / 1000.0
+    val (pxF, pyF) = unprojectSomPoint(x, y, sw, sh, cropTop, if (cropHeight > 0) cropHeight else sh)
+    val px = pxF.toDouble()
+    val py = pyF.toDouble()
     val actionable = els.filter { it.actionable }
     val inside = actionable
       .filter { px >= it.left && px <= it.right && py >= it.top && py <= it.bottom }
@@ -1368,8 +1434,8 @@ class ControlService : AccessibilityService() {
             val enough = if (state.texts >= 2) stable >= 2 else stable >= 4
             if (enough && now - seenAt >= 40) {
               markOwnAction()
-              cacheSettledWindowSnapshot()
               PerfAnalytics.addSettle((now - startedAt).toDouble())
+              prefetchSettledWindowAsync()
               Log.d(TAG, "settled in ${now - startedAt}ms pkg=${pkg ?: "?"} texts=${state.texts} nodes=${state.nodes}")
               return
             }
@@ -1551,6 +1617,8 @@ class ControlService : AccessibilityService() {
 
   companion object {
     const val SOM_MAX_SHORT_EDGE = 720
+    const val SOM_FAST_SHORT_EDGE = 576
+    const val SOM_FAST_MAX_ACTIONABLE = 28
     const val RICH_WEB_CONTROL_THRESHOLD = 8
 
     @Volatile var instance: ControlService? = null
@@ -1558,6 +1626,74 @@ class ControlService : AccessibilityService() {
 
     fun countLabeledClickableControls(elements: List<DiveElement>): Int =
       elements.count { it.clickable && it.enabled && it.label.isNotBlank() }
+
+    /**
+     * Compute safe top/bottom dead-margin crop (trimming static portrait status/navigation bars
+     * without clipping any actionable control or its yellow Set-of-Mark badge) and select 576p
+     * short-edge width when badges stay tall enough to read, or 720p on dense pages.
+     */
+    fun computeSomViewport(
+      srcW: Int,
+      srcH: Int,
+      elements: List<DiveElement>,
+    ): SomViewport {
+      val w = srcW.coerceAtLeast(1)
+      val h = srcH.coerceAtLeast(1)
+      val actionable = elements.filter { it.actionable }
+      val portrait = h > w && h >= 1200
+      val defaultTopCrop = if (portrait) (h * 32) / 1000 else 0
+      val defaultBottomCrop = if (portrait) (h * 38) / 1000 else 0
+      val badgeHeadroom = (h * 28) / 1000
+      val bottomPad = (h * 10) / 1000
+
+      val safeTop = if (actionable.isEmpty()) {
+        defaultTopCrop
+      } else {
+        val minTop = actionable.minOf { it.top }
+        min(defaultTopCrop, (minTop - badgeHeadroom).coerceAtLeast(0))
+      }
+      val safeBottom = if (actionable.isEmpty()) {
+        defaultBottomCrop
+      } else {
+        val maxBottom = actionable.maxOf { it.bottom }
+        min(defaultBottomCrop, (h - maxBottom - bottomPad).coerceAtLeast(0))
+      }
+      val cropHeight = (h - safeTop - safeBottom).coerceIn(max(1, h / 2), h - safeTop)
+
+      val shortRaw = min(w, cropHeight).coerceAtLeast(1)
+      val minControlH = actionable.minOfOrNull { (it.bottom - it.top).coerceAtLeast(1) } ?: shortRaw
+      val scaledMinAt576 = (minControlH * min(shortRaw, SOM_FAST_SHORT_EDGE)) / shortRaw
+      val targetShortEdge = if (actionable.size <= SOM_FAST_MAX_ACTIONABLE && scaledMinAt576 >= 18) {
+        SOM_FAST_SHORT_EDGE
+      } else {
+        SOM_MAX_SHORT_EDGE
+      }
+      val (dstW, dstH) = computeSomDimensions(w, cropHeight, targetShortEdge)
+      return SomViewport(
+        cropTop = safeTop,
+        cropHeight = cropHeight,
+        dstW = dstW,
+        dstH = dstH,
+      )
+    }
+
+    /** Unproject 0..1000 Set-of-Mark coordinates from a cropped viewport back to native screen px. */
+    fun unprojectSomPoint(
+      normX: Double,
+      normY: Double,
+      fullW: Int,
+      fullH: Int,
+      cropTop: Int = 0,
+      cropHeight: Int = fullH,
+    ): Pair<Float, Float> {
+      val w = fullW.coerceAtLeast(1)
+      val h = fullH.coerceAtLeast(1)
+      val effTop = cropTop.coerceIn(0, h - 1)
+      val effH = cropHeight.takeIf { it > 0 }?.coerceIn(1, h - effTop) ?: (h - effTop)
+      val px = (normX * w / 1000.0).toFloat().coerceIn(0f, (w - 1).coerceAtLeast(0).toFloat())
+      val py = (effTop + normY * effH / 1000.0).toFloat().coerceIn(0f, (h - 1).coerceAtLeast(0).toFloat())
+      return px to py
+    }
 
     /**
      * Pure downscale geometry for Lane C Set-of-Mark frames (e.g. 1440x3120 -> 720x1560).

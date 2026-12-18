@@ -64,6 +64,17 @@ object SpeculativeTreeCache {
       true
     }
 
+  /** Epoch-guarded background settle store so an immediate follow-up action never sees stale trees. */
+  fun storeSettledIfEpochMatches(expectedEpoch: Long, snapshot: SpeculativeSnapshot): Boolean =
+    synchronized(lock) {
+      if (invalidationEpoch != expectedEpoch ||
+        snapshot.windowToken.isEmpty() ||
+        snapshot.elements.isEmpty()
+      ) return false
+      latest = snapshot.copy(fromSettled = true)
+      true
+    }
+
   /** Read-only peek of the warm snapshot without consuming it (used by partial speech & postHash). */
   fun peekIfFresh(
     currentWindowToken: String,

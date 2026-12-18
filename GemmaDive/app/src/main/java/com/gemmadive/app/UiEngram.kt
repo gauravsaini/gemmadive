@@ -96,7 +96,10 @@ object UiEngram {
   private const val KIND_BACK: Byte = 6
 
   const val GATE_REFLEX = 0.85f
+  const val GATE_CLEAR_TEXT_LANE = 0.55f
   const val GATE_TEXT_LLM = 0.40f
+  const val LANE_B_DEFAULT_CONTROLS = 18
+  const val LANE_B_CLEAR_CONTROLS = 8
   const val PROTECTED_UTILITY_FLOOR = 2
   const val RICH_WEB_LABELED_CONTROLS = 8
 
@@ -270,6 +273,64 @@ object UiEngram {
    * Probe K=4 prime-modulus heads across N in {3, 2, 1}, compute context-aware gate alpha,
    * and select REFLEX (0 GPU), TEXT_LLM (no Vision ViT), or VISION_VLM (full Set-of-Mark).
    */
+  /**
+   * Ultra-fast (~10us) lock-free L1 header probe. Returns false immediately when no N-gram
+   * matches in L1 RAM, allowing Lane C to start `takeScreenshot()` in parallel right away.
+   */
+  fun hasAnyL1Hit(
+    pkg: String,
+    elements: List<DiveElement>,
+    screenW: Int,
+    screenH: Int,
+    prevActions: List<String>,
+    instruction: String,
+    precomputedScreenHash: Long = 0L,
+  ): Boolean {
+    if (mmap == null || elements.isEmpty()) return false
+    val ctx = buildContext(pkg, elements, screenW, screenH, prevActions, instruction, precomputedScreenHash)
+    val ngrams = longArrayOf(ctx.ngram1, ctx.ngram2, ctx.ngram3)
+    for (orderIdx in 2 downTo 0) {
+      val order = orderIdx + 1
+      val fp = ngrams[orderIdx]
+      for (head in HEAD_MODS.indices) {
+        val slotIdx = slotIndex(fp, order, head)
+        if (headerFps[slotIdx] == fp && headerOrders[slotIdx].toInt() == order) return true
+      }
+    }
+    return false
+  }
+
+  /**
+   * Read-only partial-speech Reflex check against the warm screen cache.
+   * Returns true only when L1 + live screen match resolves to a verified `REFLEX` button/action.
+   */
+  fun hasHighConfidencePartialHit(
+    pkg: String,
+    elements: List<DiveElement>,
+    focusedField: DiveElement?,
+    screenW: Int,
+    screenH: Int,
+    instruction: String,
+    precomputedScreenHash: Long = 0L,
+  ): Boolean {
+    if (!hasAnyL1Hit(pkg, elements, screenW, screenH, emptyList(), instruction, precomputedScreenHash)) {
+      return false
+    }
+    val dec = route(
+      pkg = pkg,
+      elements = elements,
+      focusedField = focusedField,
+      directTargets = emptyList(),
+      screenW = screenW,
+      screenH = screenH,
+      prevActions = emptyList(),
+      instruction = instruction,
+      isWebBrowser = false,
+      precomputedScreenHash = precomputedScreenHash,
+    )
+    return dec.lane == EngramLane.REFLEX && dec.gate >= GATE_REFLEX && dec.action != null
+  }
+
   fun route(
     pkg: String,
     elements: List<DiveElement>,
@@ -459,8 +520,20 @@ object UiEngram {
         alpha >= GATE_TEXT_LLM && elements.count { it.actionable } >= 2 -> EngramLane.TEXT_LLM
         else -> EngramLane.VISION_VLM
       }
+      val maxLaneBControls = if (directTargets.isNotEmpty() || alpha >= GATE_CLEAR_TEXT_LANE) {
+        LANE_B_CLEAR_CONTROLS
+      } else {
+        LANE_B_DEFAULT_CONTROLS
+      }
       val pruned = if (lane == EngramLane.TEXT_LLM) {
-        pruneElementsForTextLane(elements, resolved.target, directTargets, focusedField, ctx.queryVec)
+        pruneElementsForTextLane(
+          elements = elements,
+          priorTarget = resolved.target,
+          directTargets = directTargets,
+          focusedField = focusedField,
+          queryVec = ctx.queryVec,
+          maxControls = maxLaneBControls,
+        )
       } else emptyList()
 
       val candidate = EngramDecision(
@@ -803,24 +876,39 @@ object UiEngram {
     }
   }
 
-  /** Keep top-18 salient controls for Lane B Text-Only LLM turns (~65% prompt token savings). */
-  private fun pruneElementsForTextLane(
+  /**
+   * Keep top-8 salient controls on clear Lane B turns (`alpha >= 0.55` or visible directTarget),
+   * or top-18 controls on exploratory Lane B turns.
+   */
+  internal fun pruneElementsForTextLane(
     elements: List<DiveElement>,
     priorTarget: DiveElement?,
     directTargets: List<DiveElement>,
     focusedField: DiveElement?,
     queryVec: FloatArray,
+    maxControls: Int = LANE_B_DEFAULT_CONTROLS,
   ): List<DiveElement> {
-    if (elements.size <= 18) return elements
+    val cap = maxControls.coerceAtLeast(4)
+    if (elements.size <= cap) return elements
+    val compact = cap <= LANE_B_CLEAR_CONTROLS
     val mustKeep = LinkedHashSet<Int>()
     priorTarget?.let { mustKeep.add(it.index) }
-    directTargets.take(4).forEach { mustKeep.add(it.index) }
-    elements.filter { it.editable }.take(3).forEach { mustKeep.add(it.index) }
+    directTargets.take(if (compact) 3 else 4).forEach {
+      if (mustKeep.size < cap) mustKeep.add(it.index)
+    }
+    focusedField?.takeIf { it.index > 0 }?.let {
+      if (mustKeep.size < cap) mustKeep.add(it.index)
+    }
+    elements.filter { it.editable }.take(if (compact) 2 else 3).forEach {
+      if (mustKeep.size < cap) mustKeep.add(it.index)
+    }
     if (focusedField != null) {
       elements.filter {
         val words = "${it.label} ${it.identifier}".lowercase()
         "send" in words || "search" in words || "submit" in words || "go" in words || "done" in words
-      }.take(3).forEach { mustKeep.add(it.index) }
+      }.take(if (compact) 2 else 3).forEach {
+        if (mustKeep.size < cap) mustKeep.add(it.index)
+      }
     }
 
     val scored = elements.filter { it.index !in mustKeep }.map { el ->
@@ -832,7 +920,7 @@ object UiEngram {
     val picked = LinkedHashSet<Int>()
     picked.addAll(mustKeep)
     for ((el, _) in scored) {
-      if (picked.size >= 18) break
+      if (picked.size >= cap) break
       picked.add(el.index)
     }
     return elements.filter { it.index in picked }
