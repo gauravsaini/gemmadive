@@ -1,37 +1,37 @@
 {
-  "timestamp": "2026-12-18T20:15:50+1100",
+  "timestamp": "2026-12-18T20:29:21+1100",
   "device": "adb-R5CY13MJ2KF-9jgspS._adb-tls-connect._tcp",
-  "all_passed": true,
+  "all_passed": false,
   "scenarios": [
     {
       "name": "nav_permutations",
       "passed": true,
-      "elapsed_ms": 5949,
+      "elapsed_ms": 6013,
       "details": "home=True recents=True back=True"
     },
     {
       "name": "browser_scroll_bottom",
       "passed": true,
-      "elapsed_ms": 7520,
+      "elapsed_ms": 7392,
       "details": "scroll_bottom=True scroll_top=True micro_scroll=True"
     },
     {
       "name": "telegram_saved_messages",
-      "passed": true,
-      "elapsed_ms": 10097,
-      "details": "opened_telegram=True dry_run=True returned_home=True"
+      "passed": false,
+      "elapsed_ms": 25024,
+      "details": "opened_telegram=True dry_run=True returned_home=False"
     },
     {
       "name": "missed_step_queue_flush",
       "passed": true,
-      "elapsed_ms": 15310,
+      "elapsed_ms": 5750,
       "details": "flushed=True downstream_misfired=False"
     },
     {
       "name": "hard_stop_clears_chain",
       "passed": true,
-      "elapsed_ms": 2430,
-      "details": "cleared_queue=True stop_ack_ms=154 leaked_trailing=False"
+      "elapsed_ms": 2565,
+      "details": "cleared_queue=True stop_ack_ms=221 leaked_trailing=False"
     }
   ]
 }
