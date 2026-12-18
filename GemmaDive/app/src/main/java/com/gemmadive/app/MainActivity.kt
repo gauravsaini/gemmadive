@@ -148,6 +148,12 @@ class MainActivity : ComponentActivity() {
     PerfAnalytics.init(this)
     UiEngram.init(this)
     setContentView(R.layout.activity_main)
+    val liveVer = try {
+      packageManager.getPackageInfo(packageName, 0).versionName?.takeIf { it.isNotBlank() }
+    } catch (_: Exception) {
+      null
+    } ?: "1.6.0"
+    findViewById<TextView>(R.id.versionBadge)?.text = if (liveVer.startsWith("v")) liveVer else "v$liveVer"
     statusText = findViewById(R.id.statusText)
     modelInfoText = findViewById(R.id.modelInfoText)
     logText = findViewById(R.id.logText)
