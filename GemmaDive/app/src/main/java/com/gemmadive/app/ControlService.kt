@@ -2306,6 +2306,7 @@ class ControlService : AccessibilityService() {
 
     private val SETTINGS_PAGES = listOf(
       listOf("developer") to android.provider.Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS,
+      listOf("about phone", "device info", "android build", "build number") to android.provider.Settings.ACTION_DEVICE_INFO_SETTINGS,
       listOf("wifi", "wi-fi", "wlan") to android.provider.Settings.ACTION_WIFI_SETTINGS,
       listOf("bluetooth") to android.provider.Settings.ACTION_BLUETOOTH_SETTINGS,
       listOf("airplane", "flight mode") to android.provider.Settings.ACTION_AIRPLANE_MODE_SETTINGS,

@@ -1274,11 +1274,16 @@ class AgentLoop(
         var decision: EngramDecision
         var overlappedShotFrame: ControlService.CapturedSomFrame? = null
         val onHomeLauncherNow = control.isForegroundHomeLauncher()
+        val inWebBrowserNow = pkg.isNotEmpty() && control.handlesWebLinks(pkg)
+        val looksLikeWebDomQuery = inWebBrowserNow && Regex(
+          "\\b(?:link|button|icon|article|image|photo|video|menu|banner|checkbox|cookie|accept|close|sign\\s+in|log\\s+in|tab|address|url)\\b",
+          RegexOption.IGNORE_CASE,
+        ).containsMatchIn(effective)
         val shortMultilingualTextCandidate = calls == 0 && repeats == 0 && note.isEmpty() &&
-          !hasConnector && taskUrl == null &&
+          !hasConnector && taskUrl == null && !looksLikeWebDomQuery &&
           effective.length <= 40 && effective.split(Regex("\\s+")).size <= 6 &&
-          (onHomeLauncherNow || (!control.handlesWebLinks(pkg) && els.count { it.actionable } >= 2))
-        val installedAppsForPrompt = if (onHomeLauncherNow || shortMultilingualTextCandidate) {
+          (onHomeLauncherNow || els.count { it.actionable } >= 2 || inWebBrowserNow)
+        val installedAppsForPrompt = if (onHomeLauncherNow || shortMultilingualTextCandidate || (calls == 0 && taskUrl == null && effective.length <= 48)) {
           control.installedAppLabelsCsv(55)
         } else ""
 
@@ -1697,6 +1702,7 @@ class AgentLoop(
             cropHeight = somCropHeight,
             cropLeft = somCropLeft,
             cropWidth = somCropWidth,
+            installedAppsCsv = installedAppsForPrompt,
             delta = visionDelta,
             cropMode = somFrame.viewport.mode,
           )
@@ -1731,6 +1737,7 @@ class AgentLoop(
               cropHeight = expectedVp.cropHeight,
               cropLeft = expectedVp.cropLeft,
               cropWidth = if (expectedVp.cropWidth > 0) expectedVp.cropWidth else w,
+              installedAppsCsv = installedAppsForPrompt,
               delta = visionDelta,
               cropMode = expectedVp.mode,
             )
