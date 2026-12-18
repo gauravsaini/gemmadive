@@ -282,6 +282,7 @@ class AgentLoop(
     cropTop: Int = 0,
     cropHeight: Int = h,
     installedAppsCsv: String = "",
+    delta: IncrementalContextTracker.ContextDelta? = null,
   ): String = buildString {
     val effW = w.coerceAtLeast(1)
     val effCropH = cropHeight.takeIf { it > 0 } ?: h.coerceAtLeast(1)
@@ -343,7 +344,12 @@ class AgentLoop(
       }
       append("Screen: ${effW}x${effCropH}px, positions 0-1000 across and down\n")
     }
-    append(renderListing(elements, directTargets, effW, h, cropTop = cropTop, cropHeight = effCropH))
+    if (delta != null && delta.useDelta) {
+      append("Incremental UI update (${delta.unchangedCount} controls unchanged, ${delta.removedCount} removed; showing ${delta.deltaElements.size} changed/focused):\n")
+      append(renderListing(delta.deltaElements, directTargets, effW, h, cropTop = cropTop, cropHeight = effCropH))
+    } else {
+      append(renderListing(elements, directTargets, effW, h, cropTop = cropTop, cropHeight = effCropH))
+    }
   }
 
   @Volatile var stopped = false
@@ -1162,6 +1168,7 @@ class AgentLoop(
 
       // Persist failed & no-op action keys across calls per UI signature so we NEVER spam repeats.
       val failedByScreen = mutableMapOf<String, MutableSet<String>>()
+      val contextTracker = IncrementalContextTracker()
       var noProgressStreak = 0
       var prevDistilledCtx: EngramContext? = null
       var prevDistilledPostHash: Long = 0L
@@ -1479,6 +1486,13 @@ class AgentLoop(
               hasSendGoal = sendGoal != null,
             )
           }
+          val textDelta = contextTracker.computeAndRecord(
+            pkg = pkg,
+            elements = laneBElements,
+            focused = focusedField,
+            directTargets = directTargets,
+            convEpoch = activeEngine.currentWorkEpoch,
+          )
           val textUser = buildUserPrompt(
             effective = effective,
             where = where,
@@ -1496,10 +1510,11 @@ class AgentLoop(
             h = baseH,
             textLane = true,
             installedAppsCsv = installedAppsForPrompt,
+            delta = textDelta,
           )
           calls++
           perf.mode = "hybrid"
-          log("\u2026asking model [text-lane ${(decision.gate * 100).toInt()}%, n=${laneBElements.size}, maxTok=$laneBBudget] (call $calls)")
+          log("\u2026asking model [text-lane ${(decision.gate * 100).toInt()}%, n=${if (textDelta.useDelta) "delta:" + textDelta.deltaElements.size else laneBElements.size}, maxTok=$laneBBudget] (call $calls)")
 
           val textParsed = mutableListOf<DiveAction>()
           var trust = 0
@@ -1549,7 +1564,12 @@ class AgentLoop(
               }
               mutatedUi = mutatedUi || out.mutatedUi
               trust = out.nextTrust
-              !out.finishedTask && !stopped && actions < 25
+              // Immediate action execution: stop GPU decode at 0ms once a terminal single-clause action succeeds!
+              val immediateTerminalDone = out.ok && (
+                isTerminalSingleClauseAction(act, hasConnector, taskUrl) ||
+                  matchesTapGoal(tapGoalTarget, out.resolvedElement)
+              )
+              !immediateTerminalDone && !out.finishedTask && !stopped && actions < 25
             }
             true
           } catch (e: Exception) {
@@ -1616,6 +1636,13 @@ class AgentLoop(
 
         val somFrame: ControlService.CapturedSomFrame
         val user: String
+        val visionDelta = contextTracker.computeAndRecord(
+          pkg = pkg,
+          elements = els,
+          focused = focusedField,
+          directTargets = directTargets,
+          convEpoch = activeEngine.currentWorkEpoch,
+        )
         if (overlappedShotFrame != null) {
           somFrame = overlappedShotFrame
           val shot = somFrame.bitmap
@@ -1639,6 +1666,7 @@ class AgentLoop(
             textLane = false,
             cropTop = somCropTop,
             cropHeight = somCropHeight,
+            delta = visionDelta,
           )
         } else {
           val shotStart = SystemClock.elapsedRealtimeNanos()
@@ -1669,6 +1697,7 @@ class AgentLoop(
               textLane = false,
               cropTop = expectedVp.cropTop,
               cropHeight = expectedVp.cropHeight,
+              delta = visionDelta,
             )
             val raw = rawShotJob.await()
             kvPrepJob.await()
@@ -1698,6 +1727,7 @@ class AgentLoop(
               w = w,
               h = h,
               textLane = false,
+              delta = visionDelta,
             )
           }
         }
@@ -1753,7 +1783,11 @@ class AgentLoop(
             }
             mutatedUi = mutatedUi || out.mutatedUi
             trust = out.nextTrust
-            !out.finishedTask && !stopped && actions < 25
+            val immediateTerminalDone = out.ok && (
+              isTerminalSingleClauseAction(a, hasConnector, taskUrl) ||
+                matchesTapGoal(tapGoalTarget, out.resolvedElement)
+            )
+            !immediateTerminalDone && !out.finishedTask && !stopped && actions < 25
           }
         } catch (e: Exception) {
           perf.addModelError()

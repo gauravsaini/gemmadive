@@ -113,12 +113,9 @@ class VoiceService : Service() {
   @Volatile private var errStreak = 0
   @Volatile private var destroying = false
 
-  @Volatile private var latestPartials: List<String> = emptyList()
-  @Volatile private var latestPartialAt = 0L
-  @Volatile private var latestPartialTopNorm = ""
+  private val inputBuffer = StreamingInputBuffer()
   @Volatile private var latestScheduledPauseMs = EARLY_PAUSE_MS
   @Volatile private var earlyDispatchedNorm = ""
-  @Volatile private var partialCaptureEpoch = 0L
 
   override fun onBind(intent: Intent?): IBinder? = null
 
@@ -132,9 +129,7 @@ class VoiceService : Service() {
     CommandChainRunner.serviceLogger = ::notifyLine
     CommandChainRunner.onStopFlushed = {
       earlyHandler.removeCallbacksAndMessages(null)
-      latestPartials = emptyList()
-      latestPartialAt = 0L
-      latestPartialTopNorm = ""
+      inputBuffer.reset()
       latestScheduledPauseMs = EARLY_PAUSE_MS
       earlyDispatchedNorm = ""
     }
@@ -348,9 +343,7 @@ class VoiceService : Service() {
 
     cancelRestart()
     earlyHandler.removeCallbacksAndMessages(null)
-    latestPartials = emptyList()
-    latestPartialAt = 0L
-    latestPartialTopNorm = ""
+    inputBuffer.reset()
     latestScheduledPauseMs = EARLY_PAUSE_MS
     earlyDispatchedNorm = ""
 
@@ -471,18 +464,20 @@ class VoiceService : Service() {
     lastCallbackAt = SystemClock.elapsedRealtime()
   }
 
-  /** Freefall `audio/early.py` pause trigger: starts acting if a complete phrase pauses for 560ms. */
+  /** Streaming early-pause trigger: fires in 140-260ms on stable/silent phrases, 560ms default. */
   private val earlyPauseCheck = Runnable {
     if (destroying || !sessionActive || !wanted() || !modelReady()) return@Runnable
     if (earlyDispatchedNorm.isNotEmpty()) return@Runnable
-    val partials = latestPartials
-    val ep = partialCaptureEpoch
+    val partials = inputBuffer.latestCandidates()
+    val ep = inputBuffer.latestEpoch()
     if (partials.isEmpty()) return@Runnable
     when (val routed = CommandChainRunner.routeSpokenCandidates(this@VoiceService, partials)) {
       is SpokenRoute.Accepted -> {
-        if (CommandChainRunner.canEarlyDispatch(routed.command)) {
+        val warmSnap = SpeculativeTreeCache.peekLatestFresh()
+        val fastReflex = CommandChainRunner.computePartialPauseMs(routed.command, warmSnap) <= CommandChainRunner.FAST_PARTIAL_PAUSE_MS
+        if (CommandChainRunner.canEarlyDispatch(routed.command) || fastReflex) {
           earlyDispatchedNorm = CommandChainRunner.normalizePhrase(routed.command)
-          Log.i(TAG, "early voice pass triggered: \"${routed.command}\"")
+          Log.i(TAG, "early voice pass triggered (${latestScheduledPauseMs}ms): \"${routed.command}\"")
           CommandChainRunner.submit(
             this@VoiceService,
             routed.command,
@@ -500,11 +495,13 @@ class VoiceService : Service() {
     override fun onBeginningOfSpeech() = markAlive()
     override fun onRmsChanged(rmsdB: Float) {
       markAlive()
+      inputBuffer.pushRms(rmsdB)
       CompanionStatus.reportRms(rmsdB)
     }
     override fun onBufferReceived(buffer: ByteArray?) = markAlive()
     override fun onEndOfSpeech() {
       markAlive()
+      inputBuffer.pushRms(0f)
       CompanionStatus.reportRms(0f)
     }
     override fun onEvent(eventType: Int, params: Bundle?) = markAlive()
@@ -514,27 +511,26 @@ class VoiceService : Service() {
       val partials = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
         ?.map { it.trim() }?.filter { it.isNotEmpty() }.orEmpty()
       if (partials.isEmpty()) return
-      latestPartials = partials
-      latestPartialAt = SystemClock.elapsedRealtime()
-      partialCaptureEpoch = CommandChainRunner.currentStopEpoch
+      val ep = CommandChainRunner.currentStopEpoch
+      val update = inputBuffer.pushPartial(partials, ep)
       if (CommandChainRunner.isChainWindowOpen() ||
-        partials.any { WakeWord.match(this@VoiceService, it) != null }
+        update.candidates.any { WakeWord.match(this@VoiceService, it) != null }
       ) {
         UiEngram.prefetchAsync()
         ControlService.instance?.prefetchSpeculativeAsync()
       }
-      if (earlyDispatchedNorm.isEmpty()) {
-        val topNorm = CommandChainRunner.normalizePhrase(partials.first())
-        val previewCmd = CommandChainRunner.previewSpokenCommand(this@VoiceService, partials)
+      if (earlyDispatchedNorm.isEmpty() && update.candidates.isNotEmpty()) {
+        val previewCmd = CommandChainRunner.previewSpokenCommand(this@VoiceService, update.candidates)
         val warmSnap = SpeculativeTreeCache.peekLatestFresh()
-        val targetPauseMs = if (previewCmd != null) {
+        val basePauseMs = if (previewCmd != null) {
           CommandChainRunner.computePartialPauseMs(previewCmd, warmSnap)
         } else {
           EARLY_PAUSE_MS
         }
-        // Only reset the silence countdown when partial words actually changed or upgraded to 180ms!
-        if (topNorm != latestPartialTopNorm || targetPauseMs < latestScheduledPauseMs) {
-          latestPartialTopNorm = topNorm
+        val isFast = basePauseMs <= FAST_EARLY_PAUSE_MS
+        val targetPauseMs = inputBuffer.recommendedPauseMs(basePauseMs, isFast)
+        // Jitter-free countdown: only reschedule when text genuinely changed or pause tightened!
+        if (update.textChanged || targetPauseMs < latestScheduledPauseMs) {
           latestScheduledPauseMs = targetPauseMs
           earlyHandler.removeCallbacks(earlyPauseCheck)
           earlyHandler.postDelayed(earlyPauseCheck, targetPauseMs)
@@ -556,13 +552,13 @@ class VoiceService : Service() {
         setState(VoiceState.WAITING_MODEL)
         return
       }
+      val buffered = inputBuffer.latestCandidates()
       val candidates = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
         ?.filter { it.isNotBlank() }
-        ?.ifEmpty { latestPartials }
+        ?.ifEmpty { buffered }
         .orEmpty()
       val earlyNorm = earlyDispatchedNorm
-      latestPartials = emptyList()
-      latestPartialTopNorm = ""
+      inputBuffer.reset()
       latestScheduledPauseMs = EARLY_PAUSE_MS
       earlyDispatchedNorm = ""
       errStreak = 0
@@ -599,11 +595,10 @@ class VoiceService : Service() {
       }
 
       // Rescue recent partial speech if Android recognizer ended with NO_MATCH/TIMEOUT blip.
-      val rescued = latestPartials
-      val partialAge = SystemClock.elapsedRealtime() - latestPartialAt
+      val rescued = inputBuffer.latestCandidates()
+      val partialAge = SystemClock.elapsedRealtime() - inputBuffer.latestAtMs()
       val earlyNorm = earlyDispatchedNorm
-      latestPartials = emptyList()
-      latestPartialTopNorm = ""
+      inputBuffer.reset()
       latestScheduledPauseMs = EARLY_PAUSE_MS
       earlyDispatchedNorm = ""
       if (earlyNorm.isEmpty() && rescued.isNotEmpty() && partialAge in 0..2_500L) {

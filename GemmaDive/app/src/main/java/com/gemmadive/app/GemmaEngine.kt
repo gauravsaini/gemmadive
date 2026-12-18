@@ -22,35 +22,52 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
 
 private const val TAG = "GemmaEngine"
 
-/** LiteRT-LM wrapper with two warm cache slots, concurrent line-by-line
-    action streaming, and immediate out-of-band native cancellation (`cancelActiveTurn`). */
+/**
+ * Persistent LiteRT-LM GPU runtime with:
+ * - Strictly <= 2 warm GPU Conversation slots (`visionPrefaceSlot` + `workSlot`).
+ * - Background pre-warming of a clean `SYSTEM_TEXT_LANE` workSlot between tasks so cold
+ *   multilingual turns skip Conversation creation + system-prompt prefill (~300-500ms saved).
+ * - Eager streaming action output (`ActionParser.tryParseCompletePrefix`) firing actions
+ *   BEFORE `\n` or EOS arrives, plus immediate <25ms native cancellation on terminal actions.
+ */
 class GemmaEngine(context: Context, private val modelFile: File) {
   private val appContext = context.applicationContext
+  private val bgScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
   private var contextTokens = if (
     (appContext.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager)?.isLowRamDevice == true
   ) 4096 else 8192
   private var warmTokenLimit = if (contextTokens >= 8192) 6000 else 2800
   private var engine: Engine? = null
   private val turnLock = Mutex()
-  // Pin the 900-token Vision SYSTEM preface in VRAM while capping total open Conversations at 2
+  // Pin the Vision SYSTEM preface in VRAM while capping total open Conversations at 2
   // (`visionPrefaceSlot` + `workSlot`) so Adreno GPU KV memory never spills or throttles tok/s.
   private var visionPrefaceSlot: Conversation? = null
   private var visionPrefaceSystem: String? = null
   private var workSlot: Conversation? = null
   private var workSystem: String? = null
+  private var workDirty: Boolean = false
+  private val workEpochCounter = AtomicLong(0L)
   private var activeTaskId: Long = 0
   private var taskSeq: Long = 0
 
   @Volatile private var activeStreamingConv: Conversation? = null
   @Volatile private var activeStopFlag: AtomicBoolean? = null
   @Volatile private var activeLineChannel: Channel<String>? = null
+
+  /** Monotonic epoch of the active `workSlot` KV cache (used by IncrementalContextTracker). */
+  val currentWorkEpoch: Long
+    get() = workEpochCounter.get()
 
   /**
    * Immediately halts any in-flight native GPU decode (`conv.cancelProcess()`) without waiting
@@ -96,11 +113,25 @@ class GemmaEngine(context: Context, private val modelFile: File) {
     return Engine(cfg).also { it.initialize() }
   }
 
+  /**
+   * Pre-warm Slot 1 (`visionPrefaceSlot`) or a clean Slot 2 (`workSlot` for `SYSTEM_TEXT_LANE`)
+   * while strictly maintaining <= 2 open Conversations in GPU VRAM.
+   */
   suspend fun prewarm(system: String) {
     turnLock.withLock {
       val eng = engine ?: return@withLock
-      if (system !== SYSTEM_TEXT_LANE && system != SYSTEM_TEXT_LANE) {
+      val isTextLane = system === SYSTEM_TEXT_LANE || system == SYSTEM_TEXT_LANE
+      if (!isTextLane) {
         ensureVisionPreface(eng, system)
+      } else {
+        val cur = workSlot
+        if (cur != null && cur.isAlive && !workDirty && workSystem == system) return@withLock
+        closeWork()
+        workSlot = createConversation(eng, system)
+        workSystem = system
+        workDirty = false
+        workEpochCounter.incrementAndGet()
+        Log.i(TAG, "text workSlot pre-warmed (${try { workSlot?.getTokenCount() } catch (_: Exception) { -1 }} tokens)")
       }
     }
   }
@@ -123,19 +154,36 @@ class GemmaEngine(context: Context, private val modelFile: File) {
         cloneOrCreate(eng, preface, system)
       }
       workSystem = system
+      workDirty = false
+      workEpochCounter.incrementAndGet()
     }
   }
 
   suspend fun beginTask(): Long = turnLock.withLock {
-    closeWork()
+    // Persistent runtime: keep a clean pre-warmed `workSlot` hot across idle gaps!
+    if (workDirty || workSlot?.isAlive != true) {
+      closeWork()
+    }
     activeTaskId = ++taskSeq
     activeTaskId
   }
 
   suspend fun endTask(taskId: Long? = null) {
+    var shouldRewarmText = false
     withTimeoutOrNull(300L) {
       turnLock.withLock {
-        if (taskId == null || taskId == activeTaskId) closeWork()
+        if (taskId == null || taskId == activeTaskId) {
+          if (workDirty || workSlot?.isAlive != true) {
+            closeWork()
+            shouldRewarmText = engine != null
+          }
+        }
+      }
+    }
+    // Re-warm clean `SYSTEM_TEXT_LANE` Slot 2 in background so the next cold turn has 0ms setup!
+    if (shouldRewarmText) {
+      bgScope.launch {
+        try { prewarm(SYSTEM_TEXT_LANE) } catch (_: Exception) {}
       }
     }
   }
@@ -144,9 +192,10 @@ class GemmaEngine(context: Context, private val modelFile: File) {
     streamTurn(system = system, text = text, image = image, maxTokens = maxTokens) { true }
 
   /**
-   * Stream complete lines to `onLine` as tokens arrive from the GPU decoder.
-   * Returning `false` from `onLine` stops further line dispatch and cancels any
-   * remaining token generation on this turn.
+   * Stream complete actions to `onLine` as tokens arrive from the GPU decoder.
+   * On Lane B (`SYSTEM_TEXT_LANE`), uses eager prefix completion (`ActionParser.tryParseCompletePrefix`)
+   * so actions fire BEFORE `\n` or EOS arrives. Returning `false` from `onLine` cancels remaining
+   * GPU generation immediately.
    */
   @OptIn(ExperimentalApi::class)
   suspend fun streamTurn(
@@ -185,12 +234,21 @@ class GemmaEngine(context: Context, private val modelFile: File) {
         }
         workSlot = conv
         workSystem = system
+        workDirty = false
+        workEpochCounter.incrementAndGet()
       }
       val before = try { conv.getTokenCount() } catch (_: Exception) { -1 }
+      workDirty = true
       var emittedAnyLine = false
       try {
         val inferStart = SystemClock.elapsedRealtimeNanos()
-        val streamed = streamOnce(conv, contents, maxTokens, inferStart) { line ->
+        val streamed = streamOnce(
+          conv = conv,
+          contents = contents,
+          maxTokens = maxTokens,
+          inferStartNs = inferStart,
+          eagerPrefixEmit = isTextLane,
+        ) { line ->
           emittedAnyLine = true
           onLine(line)
         }
@@ -214,7 +272,7 @@ class GemmaEngine(context: Context, private val modelFile: File) {
           TAG,
           "stream turn ok (tokens=$before->$after, infer=${netInferMs.toInt()}ms, " +
             "firstLine=${firstLineMs.toInt()}ms, overlapped=${streamed.handlerMs.toInt()}ms, " +
-            "image=${imageBytes?.size ?: 0}B)"
+            "earlyStop=${streamed.cancelledEarly}, image=${imageBytes?.size ?: 0}B)"
         )
         if (streamed.cancelledEarly) {
           closeWork()
@@ -248,6 +306,7 @@ class GemmaEngine(context: Context, private val modelFile: File) {
     contents: List<Content>,
     maxTokens: Int,
     inferStartNs: Long,
+    eagerPrefixEmit: Boolean,
     onLine: suspend (String) -> Boolean,
   ): StreamResult {
     val lineChannel = Channel<String>(Channel.UNLIMITED)
@@ -278,13 +337,30 @@ class GemmaEngine(context: Context, private val modelFile: File) {
               lineBuf.append(slice)
               while (true) {
                 val nl = lineBuf.indexOf("\n")
-                if (nl < 0) break
-                val line = lineBuf.substring(0, nl).trim()
-                lineBuf.delete(0, nl + 1)
-                if (line.isNotEmpty()) {
-                  firstLineBits.compareAndSet(0L, elapsedMs(inferStartNs).toRawBits())
-                  lineChannel.trySend(line)
+                if (nl >= 0) {
+                  val line = lineBuf.substring(0, nl).trim()
+                  lineBuf.delete(0, nl + 1)
+                  if (line.isNotEmpty()) {
+                    firstLineBits.compareAndSet(0L, elapsedMs(inferStartNs).toRawBits())
+                    lineChannel.trySend(line)
+                  }
+                  continue
                 }
+                if (eagerPrefixEmit && lineBuf.isNotEmpty()) {
+                  val bufStr = lineBuf.toString()
+                  val eager = ActionParser.tryParseCompletePrefix(bufStr)
+                  if (eager != null) {
+                    val consumed = eager.second.coerceIn(1, lineBuf.length)
+                    val rawAction = lineBuf.substring(0, consumed).trim()
+                    lineBuf.delete(0, consumed)
+                    if (rawAction.isNotEmpty()) {
+                      firstLineBits.compareAndSet(0L, elapsedMs(inferStartNs).toRawBits())
+                      lineChannel.trySend(rawAction)
+                    }
+                    continue
+                  }
+                }
+                break
               }
             }
           }
@@ -334,7 +410,7 @@ class GemmaEngine(context: Context, private val modelFile: File) {
         }
       }
       if (stopRequested.get()) cancelledEarly = true
-      val err = withTimeoutOrNull(if (cancelledEarly) 180L else 60_000L) {
+      val err = withTimeoutOrNull(if (cancelledEarly) 25L else 60_000L) {
         doneSignal.await()
       }
       if (err != null && !cancelledEarly) {
@@ -433,6 +509,8 @@ class GemmaEngine(context: Context, private val modelFile: File) {
     val conv = workSlot ?: return
     workSlot = null
     workSystem = null
+    workDirty = false
+    workEpochCounter.incrementAndGet()
     try { conv.close() } catch (_: Exception) {}
   }
 

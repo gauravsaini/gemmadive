@@ -172,6 +172,69 @@ object ActionParser {
   fun parseAll(text: String): List<DiveAction> =
     text.lines().mapNotNull { parseLine(it) }
 
+  private val eagerQuotedCmd = Regex(
+    """^(?:open_app|open|done|search|type|tap_text|share|confirm)\s+(?:"(?:\\.|[^"\\])+"|\u201c[^\u201d]+\u201d)""",
+    RegexOption.IGNORE_CASE,
+  )
+  private val eagerZeroArgCmd = Regex(
+    """^(?:home|back|enter|recents|scroll_bottom|scroll_top)(?:[\s.;!)]|$)""",
+    RegexOption.IGNORE_CASE,
+  )
+  private val eagerNumericCmd = Regex(
+    """^(?:tap|long_press|paste|clear)\s+[#\[<]?\d+[\]>]?[\s.;!)]""",
+    RegexOption.IGNORE_CASE,
+  )
+  private val eagerSwipeCmd = Regex(
+    """^swipe\s+(?:up|down|left|right)[\s.;!)]""",
+    RegexOption.IGNORE_CASE,
+  )
+
+  /**
+   * Eager streaming action parser: returns a complete `DiveAction` + consumed character count
+   * as soon as a single-line command is syntactically complete — BEFORE `\n` or EOS arrives!
+   * Never fires early on partial integers (e.g. `tap 1` waits for delimiter before firing).
+   */
+  fun tryParseCompletePrefix(rawBuffer: String): Pair<DiveAction, Int>? {
+    if (rawBuffer.isEmpty()) return null
+    val nl = rawBuffer.indexOf('\n')
+    if (nl >= 0) {
+      val line = rawBuffer.substring(0, nl).trim()
+      val act = if (line.isNotEmpty()) parseLine(line) else null
+      return if (act != null) act to (nl + 1) else null
+    }
+    val trimmedStart = rawBuffer.trimStart(' ', '\t', '-', '*', '`', '>')
+    val leadingSkip = rawBuffer.length - trimmedStart.length
+    if (trimmedStart.isEmpty()) return null
+
+    // 1. Quoted actions complete the instant the closing quote arrives (e.g. open_app "Settings").
+    eagerQuotedCmd.find(trimmedStart)?.let { m ->
+      val act = parseLine(m.value) ?: return null
+      return act to (leadingSkip + m.range.last + 1)
+    }
+
+    // 2. Numeric actions complete once a delimiter follows the number (never splits `tap 12`).
+    eagerNumericCmd.find(trimmedStart)?.let { m ->
+      val act = parseLine(m.value.trimEnd('.', ';', '!', ')', ' ', '\t')) ?: return null
+      return act to (leadingSkip + m.range.last + 1)
+    }
+
+    // 3. Swipe actions complete once direction is followed by a delimiter.
+    eagerSwipeCmd.find(trimmedStart)?.let { m ->
+      val act = parseLine(m.value.trimEnd('.', ';', '!', ')', ' ', '\t')) ?: return null
+      return act to (leadingSkip + m.range.last + 1)
+    }
+
+    // 4. Zero-arg actions complete once followed by whitespace/punctuation.
+    if (trimmedStart.last().isWhitespace() || trimmedStart.last() in setOf('.', ';', '!', ')')) {
+      eagerZeroArgCmd.find(trimmedStart)?.let { m ->
+        val act = parseLine(m.value.trimEnd('.', ';', '!', ')', ' ', '\t')) ?: return null
+        return act to (leadingSkip + m.range.last + 1)
+      }
+    }
+
+    return null
+  }
+
   private fun unquote(s: String): String? {
     val t = s.trim()
     if ((t.startsWith("\"") && t.endsWith("\"") && t.length >= 2) ||

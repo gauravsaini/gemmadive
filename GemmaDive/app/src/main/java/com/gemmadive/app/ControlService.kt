@@ -152,6 +152,7 @@ class ControlService : AccessibilityService() {
   private fun markOwnAction() {
     lastOwnActionElapsed = SystemClock.elapsedRealtime()
     SpeculativeTreeCache.invalidate()
+    FrameRing.invalidateOnUiChange()
   }
 
   /** Fast O(1) active window token (<0.05ms, zero A11y subtree walk) for speculative cache hits. */
@@ -373,6 +374,7 @@ class ControlService : AccessibilityService() {
     ) {
       lastManualUserClickElapsed = now
       SpeculativeTreeCache.invalidate()
+      FrameRing.invalidateOnUiChange()
       val reason = if (eventType == AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED) {
         "stopped (keyboard takeover)"
       } else {
@@ -389,6 +391,7 @@ class ControlService : AccessibilityService() {
         if (now - lastGestureDispatchElapsed > UserInterventionDetector.OWN_TOUCH_GRACE_MS) {
           lastManualUserClickElapsed = now
           SpeculativeTreeCache.invalidate()
+          FrameRing.invalidateOnUiChange()
         }
       }
       AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED,
@@ -433,16 +436,32 @@ class ControlService : AccessibilityService() {
         lastShotH = cached.height
         return cached
       }
+      var captureEpoch = FrameRing.beginCaptureEpoch()
       var bmp = takeShot()
       if (bmp == null && lastShotFailureCode == 3) {
         kotlinx.coroutines.delay(280)
+        captureEpoch = FrameRing.beginCaptureEpoch()
         bmp = takeShot()
       }
       if (bmp != null) {
-        lastShotW = bmp.width
-        lastShotH = bmp.height
-        FrameRing.pushAndClone(bmp, sig)
-        PerfAnalytics.current()?.setVisualDiff(FrameRing.lastVisualDiffPct)
+        val accepted = FrameRing.pushIfLatest(bmp, sig, captureEpoch)
+        if (accepted == null) {
+          // Stale frame dropped because UI changed while takeScreenshot was in flight; re-grab latest.
+          val freshEpoch = FrameRing.beginCaptureEpoch()
+          val freshSig = uiSignature()
+          bmp = takeShot()
+          if (bmp != null) {
+            lastShotW = bmp.width
+            lastShotH = bmp.height
+            FrameRing.pushAndClone(bmp, freshSig, freshEpoch)
+            PerfAnalytics.current()?.setVisualDiff(FrameRing.lastVisualDiffPct)
+          }
+        } else {
+          lastShotW = accepted.width
+          lastShotH = accepted.height
+          PerfAnalytics.current()?.setVisualDiff(FrameRing.lastVisualDiffPct)
+          bmp = accepted
+        }
       }
       return bmp
     } finally {
