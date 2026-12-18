@@ -1,10 +1,14 @@
+<p align="center">
+  <img src="assets/gemmadive-icon.png" alt="GemmaDive app icon" width="128" height="128">
+</p>
+
 # GemmaDive
 
-An open-source, on-device Android alternative to [OpenAI Skydive](https://openai.com/index/meet-skydive/) (`com.gemmadive.app`, **v1.0.0**). Powered by Gemma 4 E2B/E4B LiteRT-LM models, GemmaDive lets you speak naturally in English or Hinglish, chain commands back-to-back, and navigate, tap, scroll, and type directly on your phone with zero cloud calls.
+An open-source, on-device Android alternative to [OpenAI Skydive](https://openai.com/index/meet-skydive/) (`com.gemmadive.app`, **v1.0.5**). Powered by Gemma 4 E2B/E4B LiteRT-LM models, GemmaDive lets you speak naturally in English or Hinglish, chain commands back-to-back, and navigate, tap, scroll, and type directly on your phone with zero cloud calls.
 
 ## Download
 
-**[Download GemmaDive v1.0.0 APK](outputs/GemmaDive-v1.0.0-debug.apk)** (debug build, 65 MB, F-Droid clean metadata)
+**[Download GemmaDive v1.0.5 APK](https://github.com/gauravsaini/gemmadive/releases/download/v1.0.5/GemmaDive-v1.0.5-debug.apk)** (debug build, 65 MB, F-Droid clean metadata)
 
 ## Features
 
@@ -52,7 +56,7 @@ cd GemmaDive
 ### 2. Install & Run Live ADB Chain Matrix + Baseline Snapshot
 
 ```bash
-adb install -r outputs/GemmaDive-v1.0.0-debug.apk
+adb install -r outputs/GemmaDive-v1.0.5-debug.apk
 python3 tools/adb_chain_matrix.py --suite all --telegram-dry-run --save-report outputs/chain_matrix_report.json
 python3 tools/analytics_loop.py --tail 40 --save-baseline outputs/baseline_v100.json
 ```
