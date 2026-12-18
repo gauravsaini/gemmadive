@@ -203,9 +203,10 @@ class ControlService : AccessibilityService() {
     val focused: DiveElement?,
     val precomputedScreenHash: Long?,
     val fromSpeculativeCache: Boolean,
+    val labeledClickableCount: Int = countLabeledClickableControls(elements),
   )
 
-  /** Consume speculative partial-speech tree snapshot if valid, otherwise walk live A11y tree. */
+  /** Consume speculative or settled warm tree snapshot if valid, otherwise walk live A11y tree. */
   fun observeTreeFast(): ObservedTree {
     val tok = quickWindowToken()
     val hit = if (tok.isNotEmpty()) SpeculativeTreeCache.consumeIfFresh(tok) else null
@@ -215,13 +216,87 @@ class ControlService : AccessibilityService() {
         focused = hit.focused,
         precomputedScreenHash = hit.screenHash,
         fromSpeculativeCache = true,
+        labeledClickableCount = hit.labeledClickableCount,
       )
     }
+    val els = treeSnapshot()
     return ObservedTree(
-      elements = treeSnapshot(),
+      elements = els,
       focused = focusedEditable(),
       precomputedScreenHash = null,
       fromSpeculativeCache = false,
+      labeledClickableCount = countLabeledClickableControls(els),
+    )
+  }
+
+  /**
+   * Capture and store a warm post-settle screen snapshot so the next chained command,
+   * macro step, or postHash computation reads the settled window in ~0.1ms.
+   */
+  private fun cacheSettledWindowSnapshot(): SpeculativeSnapshot? {
+    return try {
+      val tok = quickWindowToken()
+      if (tok.isEmpty()) return null
+      val pkg = tok.substringBefore('|')
+      val w = screenWidth
+      val h = screenHeight
+      val els = collectElements()
+      if (els.isEmpty()) return null
+      val focused = focusedEditable()
+      if (quickWindowToken() != tok) return null
+      val hash = UiEngram.canonicalScreenHash(pkg, els, w, h)
+      val snap = SpeculativeSnapshot(
+        pkg = pkg,
+        windowToken = tok,
+        elements = els,
+        focused = focused,
+        screenHash = hash,
+        screenW = w,
+        screenH = h,
+        capturedAtMs = SystemClock.elapsedRealtime(),
+        fromSettled = true,
+        labeledClickableCount = countLabeledClickableControls(els),
+      )
+      SpeculativeTreeCache.storeSettled(snap)
+      snap
+    } catch (_: Exception) {
+      null
+    }
+  }
+
+  /**
+   * Non-destructive read of the warm settled snapshot (leaving it cached for the next command
+   * or loop iteration), falling back to a single walk + store if the cache was cold.
+   */
+  fun peekSettledOrSnapshot(): ObservedTree {
+    val tok = quickWindowToken()
+    val hit = if (tok.isNotEmpty()) SpeculativeTreeCache.peekIfFresh(tok) else null
+    if (hit != null) {
+      return ObservedTree(
+        elements = hit.elements,
+        focused = hit.focused,
+        precomputedScreenHash = hit.screenHash,
+        fromSpeculativeCache = true,
+        labeledClickableCount = hit.labeledClickableCount,
+      )
+    }
+    val fresh = cacheSettledWindowSnapshot()
+    if (fresh != null) {
+      return ObservedTree(
+        elements = fresh.elements,
+        focused = fresh.focused,
+        precomputedScreenHash = fresh.screenHash,
+        fromSpeculativeCache = false,
+        labeledClickableCount = fresh.labeledClickableCount,
+      )
+    }
+    val els = treeSnapshot()
+    return ObservedTree(
+      elements = els,
+      focused = focusedEditable(),
+      precomputedScreenHash = null,
+      fromSpeculativeCache = false,
+      labeledClickableCount = countLabeledClickableControls(els),
     )
   }
 
@@ -1151,6 +1226,7 @@ class ControlService : AccessibilityService() {
         stable = 0
       }
     }
+    cacheSettledWindowSnapshot()
     PerfAnalytics.addSettle((System.currentTimeMillis() - started).toDouble())
   }
 
@@ -1292,6 +1368,7 @@ class ControlService : AccessibilityService() {
             val enough = if (state.texts >= 2) stable >= 2 else stable >= 4
             if (enough && now - seenAt >= 40) {
               markOwnAction()
+              cacheSettledWindowSnapshot()
               PerfAnalytics.addSettle((now - startedAt).toDouble())
               Log.d(TAG, "settled in ${now - startedAt}ms pkg=${pkg ?: "?"} texts=${state.texts} nodes=${state.nodes}")
               return
@@ -1474,9 +1551,13 @@ class ControlService : AccessibilityService() {
 
   companion object {
     const val SOM_MAX_SHORT_EDGE = 720
+    const val RICH_WEB_CONTROL_THRESHOLD = 8
 
     @Volatile var instance: ControlService? = null
       private set
+
+    fun countLabeledClickableControls(elements: List<DiveElement>): Int =
+      elements.count { it.clickable && it.enabled && it.label.isNotBlank() }
 
     /**
      * Pure downscale geometry for Lane C Set-of-Mark frames (e.g. 1440x3120 -> 720x1560).

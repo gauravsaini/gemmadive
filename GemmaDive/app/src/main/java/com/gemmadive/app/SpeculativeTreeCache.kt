@@ -16,10 +16,13 @@ data class SpeculativeSnapshot(
   val screenW: Int,
   val screenH: Int,
   val capturedAtMs: Long,
+  val fromSettled: Boolean = false,
+  val labeledClickableCount: Int = elements.count { it.clickable && it.enabled && it.label.isNotBlank() },
 )
 
 object SpeculativeTreeCache {
   const val DEFAULT_MAX_AGE_MS = 450L
+  const val SETTLED_MAX_AGE_MS = 1_200L
   const val MIN_PREFETCH_INTERVAL_MS = 180L
 
   internal var clockMs: () -> Long = { android.os.SystemClock.elapsedRealtime() }
@@ -50,7 +53,58 @@ object SpeculativeTreeCache {
       true
     }
 
-  /** Consume a fresh speculative snapshot if within `maxAgeMs` and on the exact same window. */
+  /**
+   * Store a freshly settled post-action screen snapshot right when `SettleSignal` confirms
+   * the new window is stable, eliminating cold 35-48ms A11y walks on the next step.
+   */
+  fun storeSettled(snapshot: SpeculativeSnapshot): Boolean =
+    synchronized(lock) {
+      if (snapshot.windowToken.isEmpty() || snapshot.elements.isEmpty()) return false
+      latest = snapshot.copy(fromSettled = true)
+      true
+    }
+
+  /** Read-only peek of the warm snapshot without consuming it (used by partial speech & postHash). */
+  fun peekIfFresh(
+    currentWindowToken: String,
+    nowMs: Long = clockMs(),
+    maxAgeMs: Long = -1L,
+  ): SpeculativeSnapshot? = synchronized(lock) {
+    val snap = latest ?: return null
+    if (currentWindowToken.isEmpty() || snap.windowToken != currentWindowToken) return null
+    val ttl = when {
+      maxAgeMs > 0L -> maxAgeMs
+      snap.fromSettled -> SETTLED_MAX_AGE_MS
+      else -> DEFAULT_MAX_AGE_MS
+    }
+    val age = nowMs - snap.capturedAtMs
+    if (age < 0L || age > ttl) {
+      if (age > ttl) latest = null
+      return null
+    }
+    snap
+  }
+
+  /** Peek the latest snapshot across whatever foreground window is currently cached, if still fresh. */
+  fun peekLatestFresh(
+    nowMs: Long = clockMs(),
+    maxAgeMs: Long = -1L,
+  ): SpeculativeSnapshot? = synchronized(lock) {
+    val snap = latest ?: return null
+    val ttl = when {
+      maxAgeMs > 0L -> maxAgeMs
+      snap.fromSettled -> SETTLED_MAX_AGE_MS
+      else -> DEFAULT_MAX_AGE_MS
+    }
+    val age = nowMs - snap.capturedAtMs
+    if (age < 0L || age > ttl) {
+      if (age > ttl) latest = null
+      return null
+    }
+    snap
+  }
+
+  /** Consume a fresh speculative or settled snapshot if within TTL and on the exact same window. */
   fun consumeIfFresh(
     currentWindowToken: String,
     nowMs: Long = clockMs(),
@@ -59,8 +113,13 @@ object SpeculativeTreeCache {
     val snap = latest ?: return null
     latest = null
     if (currentWindowToken.isEmpty() || snap.windowToken != currentWindowToken) return null
+    val ttl = if (snap.fromSettled && maxAgeMs == DEFAULT_MAX_AGE_MS) {
+      SETTLED_MAX_AGE_MS
+    } else {
+      maxAgeMs
+    }
     val age = nowMs - snap.capturedAtMs
-    if (age < 0L || age > maxAgeMs) return null
+    if (age < 0L || age > ttl) return null
     snap
   }
 

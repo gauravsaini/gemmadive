@@ -98,6 +98,26 @@ object UiEngram {
   const val GATE_REFLEX = 0.85f
   const val GATE_TEXT_LLM = 0.40f
   const val PROTECTED_UTILITY_FLOOR = 2
+  const val RICH_WEB_LABELED_CONTROLS = 8
+
+  /**
+   * True when a browser page exposes rich labeled Accessibility controls (>= 8 clickable labeled
+   * nodes) or an exact visible text target, unlocking Tier 0, Lane A, and Lane B while keeping
+   * the strict Vision VLM guard for blank canvas pages and unlabeled web icons.
+   */
+  fun isRichWebPage(
+    elements: List<DiveElement>,
+    directTargets: List<DiveElement>,
+    labeledClickableCount: Int = -1,
+  ): Boolean {
+    if (directTargets.any { it.enabled && it.label.isNotBlank() }) return true
+    val count = if (labeledClickableCount >= 0) {
+      labeledClickableCount
+    } else {
+      elements.count { it.clickable && it.enabled && it.label.isNotBlank() }
+    }
+    return count >= RICH_WEB_LABELED_CONTROLS
+  }
 
   private val RE_VERB_SEND = Regex("\\b(?:send|message|text|reply|post|tweet|submit|bhej|bhejo)\\b")
   private val RE_VERB_SEARCH = Regex("\\b(?:search|find|look up|lookup|dhoond|dhoondo|khojo)\\b")
@@ -261,6 +281,7 @@ object UiEngram {
     instruction: String,
     isWebBrowser: Boolean,
     precomputedScreenHash: Long = 0L,
+    labeledClickableCount: Int = -1,
   ): EngramDecision {
     val ctx = buildContext(pkg, elements, screenW, screenH, prevActions, instruction, precomputedScreenHash)
     val buf = mmap ?: return EngramDecision(EngramLane.VISION_VLM, 0f, ctx)
@@ -275,6 +296,7 @@ object UiEngram {
       screenW = screenW,
       screenH = screenH,
       isWebBrowser = isWebBrowser,
+      labeledClickableCount = labeledClickableCount,
     ) ?: EngramDecision(EngramLane.VISION_VLM, 0f, ctx)
   }
 
@@ -297,6 +319,7 @@ object UiEngram {
     instruction: String,
     isWebBrowser: Boolean,
     precomputedScreenHash: Long = 0L,
+    labeledClickableCount: Int = -1,
   ): EngramDecision? {
     val buf = mmap ?: return null
     if (elements.isEmpty()) return null
@@ -326,6 +349,7 @@ object UiEngram {
       screenW = screenW,
       screenH = screenH,
       isWebBrowser = isWebBrowser,
+      labeledClickableCount = labeledClickableCount,
     ) ?: return null
     return if (decision.lane == EngramLane.REFLEX && decision.action != null) decision else null
   }
@@ -340,6 +364,7 @@ object UiEngram {
     screenW: Int,
     screenH: Int,
     isWebBrowser: Boolean,
+    labeledClickableCount: Int = -1,
   ): EngramDecision? {
     data class CandidateGroup(
       val rec: SlotRecord,
@@ -381,6 +406,7 @@ object UiEngram {
       }
     }
 
+    val richWeb = isWebBrowser && isRichWebPage(elements, directTargets, labeledClickableCount)
     var bestDecision: EngramDecision? = null
     for (group in groups.values) {
       val rec = group.rec
@@ -394,9 +420,19 @@ object UiEngram {
         screenH = screenH,
       ) ?: continue
 
+      val exactSecondVisitChrome = rec.hits == 1 &&
+        rec.failures == 0 &&
+        group.headVotes == HEAD_MODS.size &&
+        rec.actionKind == KIND_TAP_CHROME &&
+        resolved.exactChromeIdAndLabel &&
+        resolved.liveScore >= 0.98f &&
+        group.maxDot >= 0.92f &&
+        (directTargets.isEmpty() || directTargets.any { it.index == resolved.target?.index })
+
       val headAgreement = (group.headVotes.toFloat() / HEAD_MODS.size.toFloat()).coerceIn(0.25f, 1f)
-      val reliability = (rec.hits.toFloat() / (rec.hits.toFloat() + 2.0f * rec.failures.toFloat() + 0.30f))
+      val baseReliability = (rec.hits.toFloat() / (rec.hits.toFloat() + 2.0f * rec.failures.toFloat() + 0.30f))
         .coerceIn(0f, 1f)
+      val reliability = if (exactSecondVisitChrome) max(baseReliability, 0.90f) else baseReliability
       val orderBoost = when (rec.order) {
         3 -> 1.08f
         2 -> 1.03f
@@ -408,11 +444,18 @@ object UiEngram {
         orderBoost
       val alpha = rawAlpha.coerceIn(0f, 0.99f)
 
+      val unlabeledWebIcon = isWebBrowser &&
+        resolved.target != null &&
+        resolved.target.label.isBlank() &&
+        resolved.liveScore < 0.95f
+      val blockedByBrowserGuard = isWebBrowser &&
+        (!richWeb || unlabeledWebIcon) &&
+        resolved.liveScore < 0.95f
+      val canPromoteReflex = rec.hits >= 2 || exactSecondVisitChrome
+
       val lane = when {
-        // Web browser pages hide DOM content from Accessibility; never skip Vision inside page bodies
-        // unless matching top browser chrome with high confidence.
-        isWebBrowser && resolved.liveScore < 0.95f -> EngramLane.VISION_VLM
-        alpha >= GATE_REFLEX && rec.hits >= 2 -> EngramLane.REFLEX
+        blockedByBrowserGuard -> EngramLane.VISION_VLM
+        alpha >= GATE_REFLEX && canPromoteReflex -> EngramLane.REFLEX
         alpha >= GATE_TEXT_LLM && elements.count { it.actionable } >= 2 -> EngramLane.TEXT_LLM
         else -> EngramLane.VISION_VLM
       }
@@ -655,6 +698,7 @@ object UiEngram {
     val target: DiveElement?,
     val liveScore: Float,
     val hint: String,
+    val exactChromeIdAndLabel: Boolean = false,
   )
 
   private fun resolveLiveAction(
@@ -684,6 +728,7 @@ object UiEngram {
       KIND_TAP_CHROME -> {
         var best: DiveElement? = null
         var bestScore = 0f
+        var bestExactBoth = false
         for (el in elements) {
           if (!el.actionable || !el.enabled) continue
           val idMatch = rec.selectorId.isNotEmpty() && el.identifier.equals(rec.selectorId, true)
@@ -705,6 +750,7 @@ object UiEngram {
           if (score > bestScore) {
             bestScore = score
             best = el
+            bestExactBoth = idMatch && labelMatch
           }
         }
         val chosen = best ?: return null
@@ -714,6 +760,7 @@ object UiEngram {
           target = chosen,
           liveScore = bestScore,
           hint = "tap ${chosen.index} (\"$shown\")",
+          exactChromeIdAndLabel = bestExactBoth,
         )
       }
       KIND_TYPE_SLOT -> {

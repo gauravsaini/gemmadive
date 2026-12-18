@@ -568,8 +568,10 @@ class AgentLoop(
       // Check if remaining clause after "open <app> and tap <target>" is already solvable in 1ms!
       if (openedLead && tapGoalTarget != null) {
         val afterOpenStart = SystemClock.elapsedRealtimeNanos()
-        val afterEls = control.treeSnapshot()
-        val quickTap = InstantGrammar.match("tap $tapGoalTarget", afterEls, control.focusedEditable())
+        val afterObs = control.observeTreeFast()
+        if (afterObs.fromSpeculativeCache) perf.addSpeculativeObsHit()
+        val afterEls = afterObs.elements
+        val quickTap = InstantGrammar.match("tap $tapGoalTarget", afterEls, afterObs.focused)
         if (quickTap is InstantGrammar.InstantOp.TapElement) {
           perf.addObserve(elapsedMs(afterOpenStart))
           val el = quickTap.element
@@ -932,6 +934,7 @@ class AgentLoop(
           instruction = effective,
           isWebBrowser = isBrowser,
           precomputedScreenHash = obs.precomputedScreenHash ?: 0L,
+          labeledClickableCount = obs.labeledClickableCount,
         )
         perf.addEngramRouteUs((SystemClock.elapsedRealtimeNanos() - routeStartNs) / 1_000.0)
 
@@ -984,9 +987,10 @@ class AgentLoop(
               perf.addEngramReflex()
               if (macroBurstCount > 0) perf.addMacroReflexHit()
               perf.mode = if (calls == 0) "engram" else "hybrid"
-              val postHash = UiEngram.canonicalScreenHash(
+              val settledObs = control.peekSettledOrSnapshot()
+              val postHash = settledObs.precomputedScreenHash ?: UiEngram.canonicalScreenHash(
                 control.foregroundPackage().orEmpty(),
-                control.treeSnapshot(),
+                settledObs.elements,
                 baseW,
                 baseH,
               )
@@ -1008,10 +1012,13 @@ class AgentLoop(
             if (macroBurstCount > 0) perf.addMacroReflexHit()
             perf.mode = if (calls == 0) "engram" else "hybrid"
             val postTreeStart = SystemClock.elapsedRealtimeNanos()
-            val postEls = control.treeSnapshot()
+            val postObs = control.peekSettledOrSnapshot()
+            if (postObs.fromSpeculativeCache) perf.addSpeculativeObsHit()
             perf.addObserve(elapsedMs(postTreeStart))
+            val postEls = postObs.elements
             val postPkg = control.foregroundPackage().orEmpty()
-            val postHash = UiEngram.canonicalScreenHash(postPkg, postEls, baseW, baseH)
+            val postHash = postObs.precomputedScreenHash
+              ?: UiEngram.canonicalScreenHash(postPkg, postEls, baseW, baseH)
             recordAndLinkStep(activeDec.context, activeAct, tappedTarget, curDirect, baseW, baseH, postHash)
 
             // Freefall Fast Decider "done?": skip redundant 1.5s VLM confirmation after terminal tap or bare compose!
@@ -1023,7 +1030,7 @@ class AgentLoop(
 
             macroBurstCount += 1
             if (macroBurstCount >= 3 || stopped) break
-            val postFocused = control.focusedEditable()
+            val postFocused = postObs.focused
             val postDirect = visibleInstructionTargets(effective, postEls, alreadyTapped)
             val postBrowser = postPkg.isNotEmpty() && control.handlesWebLinks(postPkg)
             val macroRouteStartNs = SystemClock.elapsedRealtimeNanos()
@@ -1041,6 +1048,7 @@ class AgentLoop(
               instruction = effective,
               isWebBrowser = postBrowser,
               precomputedScreenHash = postHash,
+              labeledClickableCount = postObs.labeledClickableCount,
             )
             perf.addEngramRouteUs((SystemClock.elapsedRealtimeNanos() - macroRouteStartNs) / 1_000.0)
             if (nextMacro != null) {
@@ -1162,9 +1170,10 @@ class AgentLoop(
           if (completed) {
             val fa = firstAction
             if (fa != null) {
-              val postHash = UiEngram.canonicalScreenHash(
+              val settledObs = control.peekSettledOrSnapshot()
+              val postHash = settledObs.precomputedScreenHash ?: UiEngram.canonicalScreenHash(
                 control.foregroundPackage().orEmpty(),
-                control.treeSnapshot(),
+                settledObs.elements,
                 baseW,
                 baseH,
               )
@@ -1178,9 +1187,10 @@ class AgentLoop(
             if (control.uiSignature() != batchBeforeSig) {
               val fa = firstAction
               if (fa != null) {
-                val postHash = UiEngram.canonicalScreenHash(
+                val settledObs = control.peekSettledOrSnapshot()
+                val postHash = settledObs.precomputedScreenHash ?: UiEngram.canonicalScreenHash(
                   control.foregroundPackage().orEmpty(),
-                  control.treeSnapshot(),
+                  settledObs.elements,
                   baseW,
                   baseH,
                 )
@@ -1294,9 +1304,10 @@ class AgentLoop(
         if (completed) {
           val fa = firstAction
           if (fa != null) {
-            val postHash = UiEngram.canonicalScreenHash(
+            val settledObs = control.peekSettledOrSnapshot()
+            val postHash = settledObs.precomputedScreenHash ?: UiEngram.canonicalScreenHash(
               control.foregroundPackage().orEmpty(),
-              control.treeSnapshot(),
+              settledObs.elements,
               w,
               h,
             )
@@ -1320,9 +1331,10 @@ class AgentLoop(
             noProgressStreak = 0
             val fa = firstAction
             if (fa != null) {
-              val postHash = UiEngram.canonicalScreenHash(
+              val settledObs = control.peekSettledOrSnapshot()
+              val postHash = settledObs.precomputedScreenHash ?: UiEngram.canonicalScreenHash(
                 control.foregroundPackage().orEmpty(),
-                control.treeSnapshot(),
+                settledObs.elements,
                 w,
                 h,
               )
