@@ -20,6 +20,13 @@ tap <number>            tap a listed element (prefer this; works for icon-only c
 tap_text "<label>"      tap the element showing that visible text
 tap_xy <x> <y>          tap a point (0-1000 space) when no listed element fits
 type "<text>"           type into the focused field
+copy [number|otp|link|email|phone]  copy element or pattern directly into Scratchpad (never drag selection handles)
+paste [number]          paste Scratchpad text directly into focused or numbered field
+clear [number]          clear all text in focused or numbered field
+replace [number] "<text>"  replace all text in focused or numbered field
+long_press <number>     long-press a listed control
+share ["<app name>"]    share Scratchpad/link via Android Share or named app
+search "<query>"        tap search, type query, and submit in one step
 enter                   press the keyboard Enter/Search/Send action key
 back                    press Android Back
 recents                 open the Android Recents / app switcher
@@ -27,11 +34,14 @@ swipe <up|down|left|right>
 scroll_bottom           scroll all the way to the bottom of the current page or list
 scroll_top              scroll all the way to the top of the current page or list
 home                    go to the Home Screen
-open "<app name>"       open an app by name only (never a URL, domain, or search query)
+open_app "<app name>"   launch an installed app by name only (never use for a person/chat name or in-app tab)
+open "<app name>"       open an installed app by name only (never a person/chat name, search query, or in-app tab)
 confirm "<what>"        flag a risky action (a warning beep fires, then it runs)
 done "<few words>"      the instruction is complete
 Rules: the screenshot and element list are fresh before every call. Emit every action you can decide from this screen, in order, then stop.
 Prefer tap <number>: the badge is on the control itself, so it works even when a button has no text. If the label is blank, use its icon and bracketed id. A value="..." suffix is current field text, not a label; tap_text matches visible labels.
+Never long-press pixels or drag selection handles to copy or paste; always use atomic copy, paste, clear, or replace.
+When inside an app and asked to view Messages/Inbox/Chats or open a person's chat, stay inside the current app: tap the matching tab or chat row if visible, or emit search "<name>" (or tap Search and type the name), then tap the matching result.
 If a text field is already focused AND the instruction provides exact text or a name for that field, emit type "<text>" directly (never invent placeholder words like "Hello", "Hi", or "Recipient", and never tap a microphone or voice-input icon when you need to type). If the instruction only asked to open or compose a new message without naming a recipient or message text, emit done once the compose screen opens.
 If the named app, contact, chat, item, or setting is already visible in the element list, tap it directly; do not open search first. Use search only when no listed element matches.
 For a long list, swipe to reveal off-screen controls, then use the fresh screen. After typing a message, tap its visible Send/arrow control by number, or press enter if that is the app's send key.
@@ -45,8 +55,8 @@ Emit every action you can decide from this screen, in order, then stop. Ignore a
 
 internal const val SYSTEM_TEXT_LANE = """You operate an Android phone from the listed Accessibility controls (no screenshot).
 Reply with ONE short action line (or up to 2 ordered lines), nothing else:
-tap <number> | tap_text "<label>" | type "<text>" | enter | back | recents | home | swipe <up|down|left|right> | done "<few words>"
-Rules: prefer tap <number>. Only emit type "<text>" when the instruction specifies exact words or a name (never invent placeholders like "Hello" or "Recipient"). Emit confirm "<what>" before sending/paying/deleting. Once done, emit done immediately."""
+tap <number> | tap_text "<label>" | type "<text>" | copy [number|otp|link|email|phone] | paste [number] | clear [number] | replace [number] "<text>" | long_press <number> | share ["<app>"] | search "<query>" | open_app "<app>" | enter | back | recents | home | swipe <up|down|left|right> | done "<few words>"
+Rules: prefer tap <number>. Use atomic copy/paste/clear/replace/search directly. Stay inside the current app for in-app tabs (Messages/Inbox/Chats) and chat names. Only emit type "<text>" when the instruction specifies exact words or a name (never invent placeholders like "Hello" or "Recipient"). Emit confirm "<what>" before sending/paying/deleting. Once done, emit done immediately."""
 
 /**
  * Unified UI-Engram + Freefall AgentLoop:
@@ -219,7 +229,8 @@ class AgentLoop(
 
   private fun permits(trust: Int, a: DiveAction): Boolean = when (trust) {
     0 -> true
-    1 -> a is DiveAction.Type || a === DiveAction.Enter
+    1 -> a is DiveAction.Type || a === DiveAction.Enter ||
+      a is DiveAction.Paste || a is DiveAction.Clear || a is DiveAction.ReplaceText
     else -> a is DiveAction.Say || a is DiveAction.Done || a is DiveAction.Confirm
   }
 
@@ -340,6 +351,7 @@ class AgentLoop(
   private suspend fun tryInstantTier0(
     instantOp: InstantGrammar.InstantOp,
     initialEls: List<DiveElement>,
+    initialFocused: DiveElement?,
     initialObserveMs: Double,
     taskStartElapsed: Long,
     perf: PerfAnalytics.TaskTrace,
@@ -436,6 +448,90 @@ class AgentLoop(
           TaskRunResult(completed = true, dismissed = false, userIntervened = false)
         } else null
       }
+      is InstantGrammar.InstantOp.CopyScreen -> {
+        val copied = control.copyFromScreen(initialEls, initialFocused, instantOp.index, instantOp.pattern)
+        perf.addAction(elapsedMs(actStart))
+        if (copied != null) {
+          perf.addInstantHit()
+          log("\u26A1 instant: ${instantOp.label} -> ok (${copied.length} chars)")
+          TaskRunResult(completed = true, dismissed = false, userIntervened = false)
+        } else null
+      }
+      is InstantGrammar.InstantOp.PasteClipboard -> {
+        val ok = control.pasteText(initialEls, instantOp.index)
+        perf.addAction(elapsedMs(actStart))
+        if (ok) {
+          perf.addInstantHit()
+          log("\u26A1 instant: paste -> ok")
+          TaskRunResult(completed = true, dismissed = false, userIntervened = false)
+        } else null
+      }
+      is InstantGrammar.InstantOp.ClearField -> {
+        val ok = control.clearFieldText(initialEls, instantOp.index)
+        perf.addAction(elapsedMs(actStart))
+        if (ok) {
+          perf.addInstantHit()
+          log("\u26A1 instant: clear -> ok")
+          TaskRunResult(completed = true, dismissed = false, userIntervened = false)
+        } else null
+      }
+      is InstantGrammar.InstantOp.ReplaceField -> {
+        val ok = control.replaceFieldText(instantOp.text, initialEls, instantOp.index)
+        perf.addAction(elapsedMs(actStart))
+        if (ok) {
+          perf.addInstantHit()
+          log("\u26A1 instant: replace \"${instantOp.text.take(32)}\" -> ok")
+          TaskRunResult(completed = true, dismissed = false, userIntervened = false)
+        } else null
+      }
+      is InstantGrammar.InstantOp.LongPressElement -> {
+        val el = instantOp.element
+        val beforeSig = control.uiSignature()
+        val ok = control.longPressElement(el)
+        perf.addAction(elapsedMs(actStart))
+        if (ok) {
+          perf.addInstantHit()
+          control.awaitSettled(beforeSig, minWaitMs = 45, maxWaitMs = 260)
+          log("\u26A1 instant: long_press \"${el.label}\" -> ok")
+          TaskRunResult(completed = true, dismissed = false, userIntervened = false)
+        } else null
+      }
+      is InstantGrammar.InstantOp.ShareContent -> {
+        val ok = control.shareCurrentContent(initialEls, initialFocused, instantOp.targetApp)
+        perf.addAction(elapsedMs(actStart))
+        if (ok) {
+          perf.addInstantHit()
+          val suffix = instantOp.targetApp?.let { " ($it)" }.orEmpty()
+          log("\u26A1 instant: share$suffix -> ok")
+          TaskRunResult(completed = true, dismissed = false, userIntervened = false)
+        } else null
+      }
+      is InstantGrammar.InstantOp.CompoundSearch -> {
+        val beforeSig = control.uiSignature()
+        val ok = control.executeCompoundSearch(instantOp.query, initialEls, initialFocused)
+        perf.addAction(elapsedMs(actStart))
+        if (ok) {
+          perf.addInstantHit()
+          control.awaitSettled(beforeSig, minWaitMs = 45, maxWaitMs = 280)
+          log("\u26A1 instant: search \"${instantOp.query.take(36)}\" -> ok")
+          TaskRunResult(completed = true, dismissed = false, userIntervened = false)
+        } else null
+      }
+      is InstantGrammar.InstantOp.OpenAppDirect -> {
+        perf.mode = "fast"
+        if (!confirmOpen(instantOp.appQuery)) {
+          log("open cancelled")
+          TaskRunResult(completed = false, dismissed = true, userIntervened = false)
+        } else {
+          val ok = control.openApp(instantOp.appQuery)
+          perf.addAction(elapsedMs(actStart))
+          if (ok) {
+            perf.addInstantHit()
+            log("done: opened ${instantOp.appQuery}")
+            TaskRunResult(completed = true, dismissed = false, userIntervened = false)
+          } else null
+        }
+      }
     }
   }
 
@@ -481,11 +577,21 @@ class AgentLoop(
       val initialEls = initialObs.elements
       val initialFocused = initialObs.focused
       var carryObs: ControlService.ObservedTree? = initialObs
-      val instantOp = InstantGrammar.match(effective, initialEls, initialFocused)
+      val initialOnHome = control.isForegroundHomeLauncher()
+      val initialFgLabel = try { control.foregroundLabel() } catch (_: Exception) { "" }
+      val instantOp = InstantGrammar.match(
+        utterance = effective,
+        elements = initialEls,
+        focusedField = initialFocused,
+        isOnHomeLauncher = initialOnHome,
+        foregroundAppLabel = initialFgLabel,
+        isLauncherApp = control::isKnownLauncherApp,
+      )
       if (instantOp != null) {
         val tier0Out = tryInstantTier0(
           instantOp = instantOp,
           initialEls = initialEls,
+          initialFocused = initialFocused,
           initialObserveMs = initialObserveMs,
           taskStartElapsed = taskStartElapsed,
           perf = perf,
@@ -517,12 +623,21 @@ class AgentLoop(
       var leadTargetName: String? = null
       var urlSubmitted = false
       var urlDirectTried = false
+      var inAppOffscreenHint = ""
       if (leadTarget != null) {
         val target = leadTarget.trim().trim('"').trimEnd('.', '!', '?').trim()
           .replace(Regex("^the\\s+", RegexOption.IGNORE_CASE), "")
           .replace(Regex("\\s+app$", RegexOption.IGNORE_CASE), "")
         leadTargetName = target
-        if (target.isNotEmpty() && target.split(Regex("\\s+")).size <= 4) {
+        val mayLeaveCurrentApp = InAppTabResolver.mayLaunchExternalApp(
+          utterance = effective,
+          isOnHomeLauncher = initialOnHome,
+          elementsOnScreen = initialEls,
+          foregroundAppLabel = initialFgLabel,
+        )
+        val isRealAppOrUrl = control.isKnownLauncherApp(target) ||
+          (taskUrl != null && target.equals(taskUrl, ignoreCase = true))
+        if (target.isNotEmpty() && target.split(Regex("\\s+")).size <= 4 && mayLeaveCurrentApp && isRealAppOrUrl) {
           log("requesting open: $target")
           if (confirmOpen(target)) {
             val ok = control.openApp(target)
@@ -538,6 +653,8 @@ class AgentLoop(
             log("open cancelled")
             return
           }
+        } else if (!initialOnHome && target.isNotEmpty() && !isRealAppOrUrl) {
+          inAppOffscreenHint = "Note: \"$target\" is an in-app item/chat inside $initialFgLabel and is not visible yet. Switch to the Chats/Messages tab if currently on Calls/Updates, or emit search \"$target\" (or tap Search and type \"$target\"), then tap the matching result before emitting done."
         }
       }
       if (openedLead && taskUrl != null) {
@@ -630,7 +747,7 @@ class AgentLoop(
       var urlEscapeTried = false
       var lastSig = ""
       var repeats = 0
-      var note = ""
+      var note = inAppOffscreenHint
       var prevUiSig: String? = null
       var somCropTop = 0
       var somCropHeight = 0
@@ -647,10 +764,18 @@ class AgentLoop(
       ): StepOutcome {
         val key = when (a) {
           is DiveAction.Open -> "open:" + a.app.lowercase()
+          is DiveAction.OpenApp -> "open_app:" + a.app.lowercase()
           is DiveAction.TapText -> "tap_text:" + a.label.lowercase()
           is DiveAction.Tap -> "tap:" + (els.firstOrNull { it.index == a.index }?.let { it.label.ifBlank { "#${a.index}" } } ?: "#${a.index}")
           is DiveAction.TapPoint -> "tap_xy:" + (a.x.toInt() / 50) + "," + (a.y.toInt() / 50)
           is DiveAction.Type -> "type:" + a.text
+          is DiveAction.Copy -> "copy:${a.index ?: a.pattern.name}"
+          is DiveAction.Paste -> "paste:${a.index ?: "focused"}"
+          is DiveAction.Clear -> "clear:${a.index ?: "focused"}"
+          is DiveAction.ReplaceText -> "replace:${a.index ?: "focused"}:${a.text}"
+          is DiveAction.LongPress -> "long_press:${a.index}"
+          is DiveAction.Share -> "share:${a.targetApp.orEmpty()}"
+          is DiveAction.SearchQuery -> "search:${a.query.lowercase()}"
           DiveAction.Enter -> "enter"
           DiveAction.Home -> "home"
           DiveAction.Back -> "back"
@@ -847,7 +972,105 @@ class AgentLoop(
               log(history.last())
               StepOutcome(ok, ok, false, 2, null)
             }
+            is DiveAction.Copy -> {
+              val copied = control.copyFromScreen(els, focusedField, a.index, a.pattern)
+              val ok = copied != null
+              actions++
+              history.add("copy ${a.index ?: a.pattern.name.lowercase()} -> ${if (copied != null) "ok (${copied.length} chars)" else "failed"}")
+              if (!ok) failedHere.add(key)
+              log(history.last())
+              StepOutcome(ok, ok, false, currentTrust, null)
+            }
+            is DiveAction.Paste -> {
+              val ok = control.pasteText(els, a.index)
+              actions++
+              history.add("paste ${a.index ?: ""} -> ${if (ok) "ok" else "failed"}".replace("  ", " "))
+              if (!ok) failedHere.add(key)
+              log(history.last())
+              if (ok) lastTyped = Scratchpad.readIfFresh() ?: lastTyped
+              StepOutcome(ok, ok, false, 1, focusedField)
+            }
+            is DiveAction.Clear -> {
+              val ok = control.clearFieldText(els, a.index)
+              actions++
+              history.add("clear ${a.index ?: ""} -> ${if (ok) "ok" else "failed"}".replace("  ", " "))
+              if (!ok) failedHere.add(key)
+              log(history.last())
+              StepOutcome(ok, ok, false, 1, focusedField)
+            }
+            is DiveAction.ReplaceText -> {
+              val ok = control.replaceFieldText(a.text, els, a.index)
+              actions++
+              history.add("replace \"${a.text.take(32)}\" -> ${if (ok) "ok" else "failed"}")
+              if (!ok) failedHere.add(key)
+              log(history.last())
+              if (ok) lastTyped = a.text
+              StepOutcome(ok, ok, false, 1, focusedField)
+            }
+            is DiveAction.LongPress -> {
+              val el = els.firstOrNull { it.index == a.index }
+              val ok = if (el != null) control.longPressElement(el) else false
+              actions++
+              val shownLabel = el?.label?.takeIf { it.isNotEmpty() } ?: el?.identifier ?: ""
+              history.add("long_press ${a.index} ($shownLabel) -> ${if (ok) "ok" else "failed"}")
+              if (!ok) failedHere.add(key)
+              log(history.last())
+              StepOutcome(ok, ok, false, 2, el)
+            }
+            is DiveAction.Share -> {
+              val ok = control.shareCurrentContent(els, focusedField, a.targetApp)
+              actions++
+              val suffix = a.targetApp?.let { " \"$it\"" }.orEmpty()
+              history.add("share$suffix -> ${if (ok) "ok" else "failed"}")
+              if (!ok) failedHere.add(key)
+              log(history.last())
+              StepOutcome(ok, ok, false, 2, null)
+            }
+            is DiveAction.SearchQuery -> {
+              val ok = control.executeCompoundSearch(a.query, els, focusedField)
+              actions++
+              history.add("search \"${a.query.take(36)}\" -> ${if (ok) "ok" else "failed"}")
+              if (!ok) failedHere.add(key)
+              log(history.last())
+              if (ok) lastTyped = a.query
+              StepOutcome(ok, ok, false, 2, null)
+            }
+            is DiveAction.OpenApp -> {
+              log("requesting open_app: ${a.app}")
+              if (!confirmOpen(a.app)) {
+                history.add("open_app \"${a.app}\" -> cancelled by user")
+                log("open cancelled")
+                StepOutcome(false, false, false, currentTrust, null)
+              } else {
+                val ok = control.openApp(a.app)
+                actions++
+                history.add("open_app \"${a.app}\" -> ${if (ok) "ok" else "failed"}")
+                if (!ok) failedHere.add(key)
+                log(history.last())
+                StepOutcome(ok, ok, false, 2, null)
+              }
+            }
             is DiveAction.Open -> {
+              val onHome = control.isForegroundHomeLauncher()
+              val fgLabel = try { control.foregroundLabel() } catch (_: Exception) { "" }
+              val isUrlTarget = extractUrl(a.app) != null
+              if (!onHome && !isUrlTarget && !InAppTabResolver.hasExplicitAppWord(effective)) {
+                val inAppHit = InAppTabResolver.findBestInAppControl(a.app, els, fgLabel)
+                if (inAppHit != null && inAppHit.first.actionable) {
+                  val el = inAppHit.first
+                  val ok = control.clickElement(el)
+                  actions++
+                  history.add("tap ${el.index} (${el.label}) [in-app priority] -> ${if (ok) "ok" else "failed"}")
+                  log(history.last())
+                  return@executeSingleAction StepOutcome(ok, ok, false, 2, el)
+                }
+                if (!InAppTabResolver.mayLaunchExternalApp(effective, onHome, els, fgLabel)) {
+                  failedHere.add(key)
+                  history.add("open \"${a.app}\" -> blocked (stay inside $fgLabel; use in-app tab or search)")
+                  log(history.last())
+                  return@executeSingleAction StepOutcome(false, false, false, currentTrust, null)
+                }
+              }
               log("requesting open: ${a.app}")
               if (!confirmOpen(a.app)) {
                 history.add("open \"${a.app}\" -> cancelled by user")
@@ -859,7 +1082,7 @@ class AgentLoop(
                 history.add("open \"${a.app}\" -> ${if (ok) "ok" else "failed"}")
                 if (!ok) failedHere.add(key)
                 log(history.last())
-                if (ok && taskUrl != null && extractUrl(a.app) != null) {
+                if (ok && taskUrl != null && isUrlTarget) {
                   urlSubmitted = true
                   urlDirectTried = true
                 }
@@ -1228,6 +1451,7 @@ class AgentLoop(
               }
               // Fast Decider "stale?": abort remaining streamed lines if screen jumped mid-batch.
               if (trust > 0 && act !is DiveAction.Type && act !== DiveAction.Enter &&
+                act !is DiveAction.Paste && act !is DiveAction.Clear && act !is DiveAction.ReplaceText &&
                 control.uiSignature() != batchBeforeSig
               ) {
                 perf.addSkipped()
@@ -1429,6 +1653,7 @@ class AgentLoop(
               return@streamTurn false
             }
             if (trust > 0 && a !is DiveAction.Type && a !== DiveAction.Enter &&
+              a !is DiveAction.Paste && a !is DiveAction.Clear && a !is DiveAction.ReplaceText &&
               control.uiSignature() != batchBeforeSig
             ) {
               perf.addSkipped()

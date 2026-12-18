@@ -13,6 +13,17 @@ sealed interface DiveAction {
   data object Back : DiveAction
   data object Recents : DiveAction
   data class Open(val app: String) : DiveAction
+  data class OpenApp(val app: String) : DiveAction
+  data class Copy(
+    val index: Int? = null,
+    val pattern: Scratchpad.CopyPattern = Scratchpad.CopyPattern.ALL,
+  ) : DiveAction
+  data class Paste(val index: Int? = null) : DiveAction
+  data class Clear(val index: Int? = null) : DiveAction
+  data class ReplaceText(val index: Int? = null, val text: String) : DiveAction
+  data class LongPress(val index: Int) : DiveAction
+  data class Share(val targetApp: String? = null) : DiveAction
+  data class SearchQuery(val query: String) : DiveAction
   data class Wait(val seconds: Double) : DiveAction
   data class Confirm(val what: String) : DiveAction
   data class Say(val text: String) : DiveAction
@@ -22,6 +33,7 @@ sealed interface DiveAction {
 object ActionParser {
   private val tapPoint = Regex("""^\[?\s*(?:x\s*[:=]\s*)?(-?\d+(?:\.\d+)?)\s*(?:,\s*|\s+)(?:y\s*[:=]\s*)?(-?\d+(?:\.\d+)?)\s*[\])]?\s*(?:\(.*\))?$""", RegexOption.IGNORE_CASE)
   private val num = Regex("""^[#\[<]?\s*(\d+)\s*[\]>]?\s*(?:\(.*\))?$""")
+  private val replaceIndexed = Regex("""^[#\[<]?\s*(\d+)\s*[\]>]?\s+(.+)$""")
 
   fun parseLine(raw: String): DiveAction? {
     var line = raw.trim()
@@ -56,6 +68,69 @@ object ActionParser {
       "type" -> {
         val t = unquote(rest) ?: rest.trim().trim('\u201c', '\u201d')
         if (t.isEmpty()) null else DiveAction.Type(t)
+      }
+      "copy" -> {
+        if (rest.isEmpty() || rest.startsWith("(")) {
+          DiveAction.Copy(null, Scratchpad.CopyPattern.ALL)
+        } else {
+          num.matchEntire(rest)?.let {
+            val n = it.groupValues[1].toIntOrNull() ?: return null
+            if (n < 1) null else DiveAction.Copy(index = n, pattern = Scratchpad.CopyPattern.ALL)
+          } ?: run {
+            val patText = (bare(rest) ?: rest).trim()
+            val pat = Scratchpad.parsePatternKeyword(patText)
+            DiveAction.Copy(index = null, pattern = pat)
+          }
+        }
+      }
+      "paste" -> {
+        if (rest.isEmpty() || rest.startsWith("(")) {
+          DiveAction.Paste(null)
+        } else {
+          num.matchEntire(rest)?.let {
+            val n = it.groupValues[1].toIntOrNull() ?: return null
+            if (n < 1) null else DiveAction.Paste(n)
+          }
+        }
+      }
+      "clear", "clear_text" -> {
+        if (rest.isEmpty() || rest.startsWith("(")) {
+          DiveAction.Clear(null)
+        } else {
+          num.matchEntire(rest)?.let {
+            val n = it.groupValues[1].toIntOrNull() ?: return null
+            if (n < 1) null else DiveAction.Clear(n)
+          }
+        }
+      }
+      "replace", "replace_text" -> {
+        val idxMatch = replaceIndexed.matchEntire(rest)
+        if (idxMatch != null) {
+          val n = idxMatch.groupValues[1].toIntOrNull() ?: return null
+          val payload = bare(idxMatch.groupValues[2])?.trim().orEmpty()
+          if (n < 1) null else DiveAction.ReplaceText(index = n, text = payload)
+        } else {
+          val payload = bare(rest)?.trim().orEmpty()
+          if (payload.isEmpty()) null else DiveAction.ReplaceText(index = null, text = payload)
+        }
+      }
+      "long_press", "longpress", "hold" -> {
+        num.matchEntire(rest)?.let {
+          val n = it.groupValues[1].toIntOrNull() ?: return null
+          if (n < 1) null else DiveAction.LongPress(n)
+        }
+      }
+      "share" -> {
+        if (rest.isEmpty() || rest.startsWith("(")) DiveAction.Share(null)
+        else DiveAction.Share(bare(rest)?.trim()?.takeIf { it.isNotEmpty() })
+      }
+      "search" -> {
+        val q = bare(rest)?.trim().orEmpty()
+        if (q.isEmpty()) null else DiveAction.SearchQuery(q)
+      }
+      "open_app", "openapp", "launch_app" -> {
+        val a = bare(rest)?.trim().orEmpty()
+        if (a.isEmpty()) null else DiveAction.OpenApp(a)
       }
       "enter" -> if (rest.isEmpty() || rest.startsWith("(")) DiveAction.Enter else null
       "home" -> if (rest.isEmpty() || rest.startsWith("(")) DiveAction.Home else null

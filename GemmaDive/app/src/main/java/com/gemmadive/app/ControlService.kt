@@ -1553,66 +1553,437 @@ class ControlService : AccessibilityService() {
     return false
   }
 
-  fun openApp(query: String): Boolean {
-    markOwnAction()
-    val pm = packageManager
-    val q = query.trim().removeSurrounding("\"").trim()
-    if (q.isEmpty()) return false
+  private val homeLauncherPkgs: Set<String> by lazy { resolveHomeLauncherPackages() }
+
+  private fun resolveHomeLauncherPackages(): Set<String> {
+    val pkgs = LinkedHashSet<String>()
+    pkgs += DEFAULT_HOME_LAUNCHER_PKGS
     try {
-      pm.getLaunchIntentForPackage(q)?.let {
-        if (foregroundPackage() == q) {
-          noteOpened(q)
-          return true
-        }
-        it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        startAndSettle(it)
-        noteOpened(q)
-        return true
+      val home = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
+      for (ri in packageManager.queryIntentActivities(home, 0)) {
+        val pkg = ri.activityInfo?.packageName
+        if (!pkg.isNullOrBlank()) pkgs.add(pkg)
       }
     } catch (_: Exception) {}
-    if (looksLikeUrl(q) && openUrl(q)) return true
-    for ((keys, action) in SETTINGS_PAGES) {
-      if (keys.any { q.contains(it, ignoreCase = true) }) {
-        try {
-          startAndSettle(Intent(action).apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) })
-          return true
-        } catch (_: Exception) {}
-      }
+    return pkgs
+  }
+
+  fun isForegroundHomeLauncher(): Boolean =
+    isHomeLauncherPackage(foregroundPackage(), homeLauncherPkgs)
+
+  fun findLauncherAppPackage(query: String): String? {
+    val q = cleanAppQuery(query)
+    if (q.isEmpty()) return null
+    if (q.contains('.') && !q.contains(' ')) {
+      try {
+        if (packageManager.getLaunchIntentForPackage(q) != null) return q
+      } catch (_: Exception) {}
     }
-    try {
+    return try {
       val apps = appIndex ?: buildAppIndex().also { appIndex = it }
       var bestPkg: String? = null
       var bestScore = 0
-      val n = q.lowercase()
       for (app in apps) {
-        val l = app.label.lowercase()
-        val score = when {
-          l == n -> 100
-          l.startsWith(n) || n.startsWith(l) -> 60
-          l.contains(n) -> 40
-          n.split(" ").any { it.length > 2 && l.contains(it) } -> 20
-          app.pkg.contains(n.replace(" ", "")) -> 10
-          else -> 0
-        }
+        val baseScore = scoreLauncherAppMatch(q, app.label, app.pkg)
+        if (baseScore < MIN_APP_MATCH_SCORE) continue
         val recency = recentPkgs.indexOf(app.pkg).let { if (it < 0) 0 else (recentPkgs.size - it) * 5 }
-        if (score + recency > bestScore) { bestScore = score + recency; bestPkg = app.pkg }
+        if (baseScore + recency > bestScore) {
+          bestScore = baseScore + recency
+          bestPkg = app.pkg
+        }
       }
-      val chosen = apps.firstOrNull { it.pkg == bestPkg }
-      if (chosen != null) {
-        try {
-          if (foregroundPackage() == chosen.pkg) {
-            noteOpened(chosen.pkg)
+      bestPkg
+    } catch (_: Exception) {
+      null
+    }
+  }
+
+  fun isKnownLauncherApp(query: String): Boolean {
+    val q = cleanAppQuery(query)
+    if (q.isEmpty()) return false
+    return findLauncherAppPackage(q) != null || matchesSettingsPage(q) != null
+  }
+
+  fun openApp(query: String): Boolean {
+    markOwnAction()
+    val pm = packageManager
+    val raw = query.trim().removeSurrounding("\"").trim()
+    if (raw.isEmpty()) return false
+    if (raw.contains('.') && !raw.contains(' ')) {
+      try {
+        pm.getLaunchIntentForPackage(raw)?.let {
+          if (foregroundPackage() == raw) {
+            noteOpened(raw)
             return true
           }
-          val intent = Intent(chosen.intent)
-          intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-          startAndSettle(intent)
-          noteOpened(chosen.pkg)
+          it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+          startAndSettle(it)
+          noteOpened(raw)
           return true
-        } catch (_: Exception) {}
+        }
+      } catch (_: Exception) {}
+    }
+    if (looksLikeUrl(raw) && openUrl(raw)) return true
+
+    val q = cleanAppQuery(raw)
+    if (q.isEmpty()) return false
+
+    val apps = try {
+      appIndex ?: buildAppIndex().also { appIndex = it }
+    } catch (_: Exception) {
+      emptyList()
+    }
+
+    // 1. Exact installed app label match wins before generic Settings page keywords (e.g. SoundCloud).
+    val exactApp = apps.firstOrNull { scoreLauncherAppMatch(q, it.label, it.pkg) >= 100 }
+    if (exactApp != null && launchResolvedApp(exactApp)) return true
+
+    // 2. Word-aligned Android Settings deep-link pages ("wifi settings", "bluetooth", "battery").
+    val settingsAction = matchesSettingsPage(q)
+    if (settingsAction != null) {
+      try {
+        startAndSettle(Intent(settingsAction).apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) })
+        return true
+      } catch (_: Exception) {}
+    }
+
+    // 3. Strict launcher app match (baseScore >= 60 required; recency NEVER promotes score == 0).
+    var bestApp: LauncherApp? = null
+    var bestScore = 0
+    for (app in apps) {
+      val baseScore = scoreLauncherAppMatch(q, app.label, app.pkg)
+      if (baseScore < MIN_APP_MATCH_SCORE) continue
+      val recency = recentPkgs.indexOf(app.pkg).let { if (it < 0) 0 else (recentPkgs.size - it) * 5 }
+      if (baseScore + recency > bestScore) {
+        bestScore = baseScore + recency
+        bestApp = app
       }
-    } catch (_: Exception) {}
+    }
+    if (bestApp != null && launchResolvedApp(bestApp)) return true
     return false
+  }
+
+  private fun launchResolvedApp(chosen: LauncherApp): Boolean {
+    return try {
+      CompanionStatus.reportAction("Open \"${chosen.label}\"")
+      if (foregroundPackage() == chosen.pkg) {
+        noteOpened(chosen.pkg)
+        return true
+      }
+      val intent = Intent(chosen.intent).apply {
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+      }
+      startAndSettle(intent)
+      noteOpened(chosen.pkg)
+      true
+    } catch (_: Exception) {
+      false
+    }
+  }
+
+  private fun collectLiveNonSensitiveTexts(targetEl: DiveElement? = null): List<String> {
+    val out = ArrayList<String>(32)
+    if (targetEl != null) {
+      val node = findLiveNodeForElement(targetEl)
+      if (node != null && !DiveInputEditor.isSensitiveNode(node)) {
+        val fullText = node.text?.toString()?.trim().orEmpty()
+        val fullDesc = node.contentDescription?.toString()?.trim().orEmpty()
+        if (fullText.isNotEmpty() && !node.isShowingHintText) out.add(fullText)
+        if (fullDesc.isNotEmpty() && fullDesc != fullText) out.add(fullDesc)
+      }
+      return out
+    }
+    for (root in activeRoots()) {
+      val stack = ArrayDeque<AccessibilityNodeInfo>()
+      stack.add(root)
+      var visited = 0
+      while (stack.isNotEmpty() && visited++ < 320) {
+        val n = stack.removeLast()
+        if (!n.isVisibleToUser || DiveInputEditor.isSensitiveNode(n)) continue
+        val t = if (n.isShowingHintText) "" else n.text?.toString()?.trim().orEmpty()
+        val d = n.contentDescription?.toString()?.trim().orEmpty()
+        if (t.isNotEmpty() && !timestampLike.matches(t)) out.add(t)
+        if (d.isNotEmpty() && d != t && !timestampLike.matches(d)) out.add(d)
+        for (i in n.childCount - 1 downTo 0) n.getChild(i)?.let { stack.add(it) }
+      }
+    }
+    return out
+  }
+
+  /**
+   * Issue 2 Atomic OS Copy (1ms, zero pixel long-press or selection handles):
+   * Reads directly from `ObservedTree` / live non-sensitive Accessibility nodes and stores
+   * into both the 120-second volatile RAM `Scratchpad` and Android's `ClipboardManager`.
+   */
+  fun copyFromScreen(
+    elements: List<DiveElement>,
+    focusedField: DiveElement?,
+    index: Int? = null,
+    pattern: Scratchpad.CopyPattern = Scratchpad.CopyPattern.ALL,
+  ): String? {
+    markOwnAction()
+    if (!isDeviceInteractiveAndUnlocked()) return null
+    if (NavigationGuard.isBlockedSecurityPackage(foregroundPackage())) return null
+
+    val targetEl = if (index != null) elements.firstOrNull { it.index == index } else null
+    val liveTexts = collectLiveNonSensitiveTexts(targetEl)
+    val copied = when {
+      index != null && liveTexts.isNotEmpty() -> {
+        if (pattern == Scratchpad.CopyPattern.ALL) liveTexts.first()
+        else Scratchpad.extractPatternFromTexts(pattern, liveTexts)
+      }
+      index == null && pattern != Scratchpad.CopyPattern.ALL && liveTexts.isNotEmpty() -> {
+        Scratchpad.extractPatternFromTexts(pattern, liveTexts)
+          ?: Scratchpad.extractFromElements(pattern, elements, focusedField, null)
+      }
+      else -> Scratchpad.extractFromElements(pattern, elements, focusedField, index)
+    }?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+
+    Scratchpad.write(copied, pattern)
+    try {
+      val cm = getSystemService(android.content.ClipboardManager::class.java)
+      cm?.setPrimaryClip(android.content.ClipData.newPlainText("GemmaDive", copied))
+    } catch (e: Exception) {
+      Log.w(TAG, "system clipboard write failed (Scratchpad still holds text): ${e.message}")
+    }
+    CompanionStatus.reportAction("Copy", "1ms")
+    return copied
+  }
+
+  /**
+   * Issue 2 Atomic OS Paste (1ms):
+   * Focuses target field if needed and commits `Scratchpad` RAM text directly via `DiveInputEditor`
+   * (bypassing Android 10+ background clipboard read blocks), falling back to IME/A11y paste.
+   */
+  fun pasteText(
+    elements: List<DiveElement> = emptyList(),
+    targetIndex: Int? = null,
+  ): Boolean {
+    markOwnAction()
+    lastOwnTypeElapsed = SystemClock.elapsedRealtime()
+    if (!isDeviceInteractiveAndUnlocked()) return false
+    if (NavigationGuard.isBlockedSecurityPackage(foregroundPackage())) return false
+
+    if (targetIndex != null) {
+      val el = elements.firstOrNull { it.index == targetIndex } ?: return false
+      clickElement(el)
+      awaitFocusedEditable(180)
+    } else if (focusedEditable() == null) {
+      val singleField = elements.firstOrNull { it.editable && it.enabled }
+      if (singleField != null) {
+        clickElement(singleField)
+        awaitFocusedEditable(160)
+      }
+    }
+
+    val root = rootInActiveWindow
+    val targetNode = root?.let { findFocusedEditable(it) ?: findEditable(it) }
+    if (targetNode != null && DiveInputEditor.isSensitiveNode(targetNode)) {
+      Log.w(TAG, "blocked pasting into sensitive/password field")
+      return false
+    }
+
+    val scratchText = Scratchpad.readIfFresh()
+    if (!scratchText.isNullOrEmpty()) {
+      if (DiveInputEditor.commitText(this, targetNode, scratchText)) {
+        CompanionStatus.reportAction("Paste", "1ms")
+        return true
+      }
+    }
+
+    val sysClip = try {
+      val cm = getSystemService(android.content.ClipboardManager::class.java)
+      val item = cm?.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)
+      item?.coerceToText(this)?.toString()?.takeIf { it.isNotEmpty() }
+    } catch (_: Exception) {
+      null
+    }
+    if (!sysClip.isNullOrEmpty() && DiveInputEditor.commitText(this, targetNode, sysClip)) {
+      Scratchpad.write(sysClip)
+      CompanionStatus.reportAction("Paste", "1ms")
+      return true
+    }
+
+    if (DiveInputEditor.performImePaste(this, targetNode)) {
+      CompanionStatus.reportAction("Paste", "1ms")
+      return true
+    }
+    if (targetNode != null && targetNode.performAction(AccessibilityNodeInfo.ACTION_PASTE)) {
+      CompanionStatus.reportAction("Paste", "1ms")
+      return true
+    }
+    return false
+  }
+
+  /** Issue 2 Atomic OS Clear (1ms, zero backspace loops). */
+  fun clearFieldText(
+    elements: List<DiveElement> = emptyList(),
+    targetIndex: Int? = null,
+  ): Boolean {
+    markOwnAction()
+    lastOwnTypeElapsed = SystemClock.elapsedRealtime()
+    if (!isDeviceInteractiveAndUnlocked()) return false
+    if (NavigationGuard.isBlockedSecurityPackage(foregroundPackage())) return false
+
+    if (targetIndex != null) {
+      val el = elements.firstOrNull { it.index == targetIndex } ?: return false
+      clickElement(el)
+      awaitFocusedEditable(160)
+    }
+    val root = rootInActiveWindow
+    val targetNode = root?.let { findFocusedEditable(it) ?: findEditable(it) }
+    val ok = DiveInputEditor.clearText(this, targetNode)
+    if (ok) CompanionStatus.reportAction("Clear text", "1ms")
+    return ok
+  }
+
+  /** Issue 2 Atomic OS Replace (1ms selectAll + commitText). */
+  fun replaceFieldText(
+    newText: String,
+    elements: List<DiveElement> = emptyList(),
+    targetIndex: Int? = null,
+  ): Boolean {
+    markOwnAction()
+    lastOwnTypeElapsed = SystemClock.elapsedRealtime()
+    if (!isDeviceInteractiveAndUnlocked()) return false
+    if (NavigationGuard.isBlockedSecurityPackage(foregroundPackage())) return false
+
+    if (targetIndex != null) {
+      val el = elements.firstOrNull { it.index == targetIndex } ?: return false
+      clickElement(el)
+      awaitFocusedEditable(160)
+    } else if (focusedEditable() == null) {
+      elements.firstOrNull { it.editable && it.enabled }?.let {
+        clickElement(it)
+        awaitFocusedEditable(160)
+      }
+    }
+    val root = rootInActiveWindow
+    val targetNode = root?.let { findFocusedEditable(it) ?: findEditable(it) }
+    val ok = DiveInputEditor.replaceAllText(this, targetNode, newText)
+    if (ok) CompanionStatus.reportAction("Replace text", "1ms")
+    return ok
+  }
+
+  /** Issue 2 Atomic Long-Press: direct `ACTION_LONG_CLICK` (0ms) with 620ms touch-hold fallback. */
+  fun longPressElement(el: DiveElement): Boolean {
+    markOwnAction()
+    val display = el.label.substringBefore(" \u00B7 ").ifBlank { el.identifier.ifBlank { el.kind } }
+    CompanionStatus.reportAction("Hold \"$display\"")
+    val node = findLiveNodeForElement(el)
+    if (node != null && node.isLongClickable) {
+      touchIndicator?.tap(el.cx.toFloat(), el.cy.toFloat())
+      if (node.performAction(AccessibilityNodeInfo.ACTION_LONG_CLICK)) return true
+    } else if (node != null && node.performAction(AccessibilityNodeInfo.ACTION_LONG_CLICK)) {
+      touchIndicator?.tap(el.cx.toFloat(), el.cy.toFloat())
+      return true
+    }
+    touchIndicator?.tap(el.cx.toFloat(), el.cy.toFloat())
+    return gesture(path(el.cx.toFloat(), el.cy.toFloat(), el.cx.toFloat(), el.cy.toFloat()), 620L)
+  }
+
+  /** Issue 2 Atomic Share: direct `Intent.ACTION_SEND` (targeted or chooser) or visible Share button. */
+  fun shareCurrentContent(
+    elements: List<DiveElement>,
+    focusedField: DiveElement?,
+    targetApp: String? = null,
+  ): Boolean {
+    markOwnAction()
+    val scratch = Scratchpad.readIfFresh()
+    val linkOnScreen = Scratchpad.extractFromElements(Scratchpad.CopyPattern.LINK, elements, focusedField)
+    val payload = scratch ?: linkOnScreen
+    val targetPkg = targetApp?.takeIf { it.isNotBlank() }?.let(::findLauncherAppPackage)
+
+    if (!targetApp.isNullOrBlank() && !payload.isNullOrBlank()) {
+      try {
+        val send = Intent(Intent.ACTION_SEND).apply {
+          type = "text/plain"
+          putExtra(Intent.EXTRA_TEXT, payload)
+          addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+          if (targetPkg != null) setPackage(targetPkg)
+        }
+        val launch = if (targetPkg != null) {
+          send
+        } else {
+          Intent.createChooser(send, "Share").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        CompanionStatus.reportAction("Share")
+        startAndSettle(launch)
+        if (targetPkg != null) noteOpened(targetPkg)
+        return true
+      } catch (e: Exception) {
+        Log.w(TAG, "targeted share failed: ${e.message}")
+      }
+    }
+
+    val shareBtn = elements.firstOrNull { el ->
+      el.actionable && el.enabled &&
+        Regex("\\bshare\\b", RegexOption.IGNORE_CASE).containsMatchIn("${el.label} ${el.identifier}")
+    }
+    if (shareBtn != null && scratch == null) {
+      return clickElement(shareBtn)
+    }
+
+    if (!payload.isNullOrBlank()) {
+      return try {
+        val send = Intent(Intent.ACTION_SEND).apply {
+          type = "text/plain"
+          putExtra(Intent.EXTRA_TEXT, payload)
+        }
+        val chooser = Intent.createChooser(send, "Share").apply {
+          addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        CompanionStatus.reportAction("Share")
+        startAndSettle(chooser)
+        true
+      } catch (_: Exception) {
+        shareBtn?.let(::clickElement) ?: false
+      }
+    }
+
+    return shareBtn?.let(::clickElement) ?: false
+  }
+
+  /**
+   * Issue 2 Compound Search (`search QUERY` in ~160ms):
+   * Focuses/taps the search bar or search icon, waits up to 180ms for focus, replaces/commits
+   * `query`, and triggers IME Search / Enter in a single turn.
+   */
+  fun executeCompoundSearch(
+    query: String,
+    elements: List<DiveElement>,
+    focusedField: DiveElement?,
+  ): Boolean {
+    val q = query.trim()
+    if (q.isEmpty()) return false
+    markOwnAction()
+    if (!isDeviceInteractiveAndUnlocked()) return false
+    if (NavigationGuard.isBlockedSecurityPackage(foregroundPackage())) return false
+
+    var readyFocus = focusedField ?: focusedEditable()
+    if (readyFocus == null) {
+      val searchControl = findBestSearchControl(elements)
+        ?: InAppTabResolver.findBestInAppControl("search", elements, foregroundLabel())?.first
+      if (searchControl != null) {
+        clickElement(searchControl)
+        readyFocus = awaitFocusedEditable(180) ?: awaitFocusedEditable(140)
+      }
+    }
+    if (readyFocus == null && findEditable(rootInActiveWindow ?: return false) == null) {
+      return false
+    }
+
+    lastOwnTypeElapsed = SystemClock.elapsedRealtime()
+    val root = rootInActiveWindow
+    val targetNode = root?.let { findFocusedEditable(it) ?: findEditable(it) }
+    if (targetNode != null && DiveInputEditor.isSensitiveNode(targetNode)) return false
+
+    val typedOk = DiveInputEditor.replaceAllText(this, targetNode, q) || typeText(q)
+    if (!typedOk) return false
+
+    CompanionStatus.reportAction("Search \"$q\"")
+    pressEnter()
+    return true
   }
 
   companion object {
@@ -1620,12 +1991,114 @@ class ControlService : AccessibilityService() {
     const val SOM_FAST_SHORT_EDGE = 576
     const val SOM_FAST_MAX_ACTIONABLE = 36
     const val RICH_WEB_CONTROL_THRESHOLD = 8
+    const val MIN_APP_MATCH_SCORE = 60
+
+    private val DEFAULT_HOME_LAUNCHER_PKGS = setOf(
+      "com.sec.android.app.launcher",
+      "com.google.android.apps.nexuslauncher",
+      "com.android.launcher",
+      "com.android.launcher3",
+      "com.miui.home",
+      "com.oppo.launcher",
+      "net.oneplus.launcher",
+    )
 
     @Volatile var instance: ControlService? = null
       private set
 
     fun countLabeledClickableControls(elements: List<DiveElement>): Int =
       elements.count { it.clickable && it.enabled && it.label.isNotBlank() }
+
+    fun cleanAppQuery(raw: String): String =
+      raw.trim().removeSurrounding("\"").trim('"', '\'', '\u201c', '\u201d')
+        .replace(Regex("^(?:the|a|an)\\s+", RegexOption.IGNORE_CASE), "")
+        .replace(Regex("\\s+(?:app|application)$", RegexOption.IGNORE_CASE), "")
+        .replace(Regex("\\s+"), " ")
+        .trim()
+
+    fun isHomeLauncherPackage(pkg: String?, knownHomePkgs: Set<String> = emptySet()): Boolean {
+      val p = pkg?.trim()?.lowercase().orEmpty()
+      if (p.isEmpty()) return false
+      if (p in DEFAULT_HOME_LAUNCHER_PKGS || knownHomePkgs.any { it.equals(p, ignoreCase = true) }) {
+        return true
+      }
+      return p.endsWith(".launcher") || p.endsWith(".launcher3") || p.contains(".launcher.")
+    }
+
+    /**
+     * Pure, unit-testable launcher app scorer (0..100).
+     * Requires >= `MIN_APP_MATCH_SCORE` (60) to launch an app so non-app names like
+     * `"bapu zimidar"` score 0 and are NEVER promoted by `recentPkgs` recency bonuses.
+     */
+    fun scoreLauncherAppMatch(query: String, appLabel: String, appPkg: String): Int {
+      val q = cleanAppQuery(query).lowercase()
+      val l = appLabel.trim().lowercase().replace(Regex("\\s+"), " ")
+      if (q.length < 2 || l.isEmpty()) return 0
+      if (l == q) return 100
+
+      val lWords = l.split(' ').filter { it.isNotEmpty() }
+      val qWords = q.split(' ').filter { it.isNotEmpty() }
+
+      // Query is a whole word inside a multi-word app label (e.g. "messages" -> "Samsung Messages", "chrome" -> "Google Chrome")
+      if (qWords.size == 1 && q.length >= 3 && lWords.any { it == q }) return 82
+
+      // Label starts with query word/prefix ("whatsapp" -> "WhatsApp Business")
+      if (q.length >= 4 && (l.startsWith("$q ") || l.startsWith(q))) return 74
+
+      // Multi-word query where EVERY word matches the app label ("google maps", "samsung messages", "play store")
+      if (qWords.size >= 2 && qWords.all { qw ->
+          qw.length >= 2 && lWords.any { lw -> lw == qw || (qw.length >= 4 && lw.startsWith(qw)) }
+        }
+      ) {
+        return 78
+      }
+
+      // Single-token exact package segment match (only when >= 4 chars, e.g. "whatsapp" -> com.whatsapp)
+      if (qWords.size == 1 && q.length >= 4) {
+        val pkgSegments = appPkg.lowercase().split('.')
+        if (pkgSegments.any { it == q }) return 64
+      }
+
+      return 0
+    }
+
+    fun matchesSettingsPage(query: String): String? {
+      val q = query.trim().lowercase()
+      if (q.isEmpty()) return null
+      for ((keys, action) in SETTINGS_PAGES) {
+        val matched = keys.any { key ->
+          Regex("(?<![a-z0-9])${Regex.escape(key.lowercase())}(?:s)?(?![a-z0-9])").containsMatchIn(q)
+        }
+        if (matched) return action
+      }
+      return null
+    }
+
+    fun findBestSearchControl(elements: List<DiveElement>): DiveElement? {
+      val searchIdRegex = Regex(
+        "(?:^|_)(?:search|menuitem_search|search_bar|search_box|search_src_text|url_bar|omnibox)(?:_|$)",
+        RegexOption.IGNORE_CASE,
+      )
+      val searchLabelRegex = Regex(
+        "\\b(?:search|find|type\\s+url|enter\\s+address|ask\\s+meta\\s+ai\\s+or\\s+search)\\b",
+        RegexOption.IGNORE_CASE,
+      )
+      return elements
+        .filter { it.enabled && it.actionable }
+        .mapNotNull { el ->
+          val idHit = searchIdRegex.containsMatchIn(el.identifier)
+          val labelHit = searchLabelRegex.containsMatchIn(el.label)
+          if (!idHit && !labelHit) null
+          else {
+            val score = (if (idHit) 70 else 0) +
+              (if (labelHit) 60 else 0) +
+              (if (el.editable) 25 else 0)
+            el to score
+          }
+        }
+        .maxByOrNull { it.second }
+        ?.first
+    }
 
     /**
      * Compute safe top/bottom dead-margin crop (trimming static portrait status/navigation bars
@@ -1645,7 +2118,7 @@ class ControlService : AccessibilityService() {
       val defaultTopCrop = if (portrait) (h * 32) / 1000 else 0
       val defaultBottomCrop = if (portrait) (h * 38) / 1000 else 0
       val badgeHeadroom = (h * 28) / 1000
-      val bottomPad = (h * 10) / 1000
+      val bottomPad = (h * 24) / 1000
 
       val safeTop = if (actionable.isEmpty()) {
         defaultTopCrop

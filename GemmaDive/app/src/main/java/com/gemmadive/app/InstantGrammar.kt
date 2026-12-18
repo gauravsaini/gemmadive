@@ -3,20 +3,10 @@ package com.gemmadive.app
 import android.os.SystemClock
 
 /**
- * Freefall-inspired 1ms Zero-Model Instant Command Grammar + 15s Stateful Repeat:
- * Executes deterministic single-step spoken/typed commands in ~1ms on the CPU
- * without calling the GPU VLM, while routing through the same RiskSound safety gate.
- *
- * Supported zero-model commands:
- * - Navigation: "home", "back", "go back", "recents", "recent apps", "app switcher"
- * - Scroll/Swipe: "scroll down", "scroll up", "swipe left", "swipe right",
- *   "scroll to bottom", "scroll to top"
- * - Stateful repeat (within 15s): "again", "repeat", "phir se", "ek baar aur",
- *   and "a little more" / "thoda aur" (half-distance micro-scroll)
- * - Direct typing (when editable focused): "type <text>", "write <text>"
- * - Direct submit: "press enter", "hit enter", "submit"
- * - Direct visible-label tap: "tap <label>", "click <label>", "press <label>", "select <label>"
- *   (only when single-clause and unambiguously matched on the live Accessibility tree)
+ * Freefall-inspired 1ms Zero-Model Instant Command Grammar + 15s Stateful Repeat +
+ * Issue 1 Strict 3-Level In-App Priority + Issue 2 Atomic/Compound OS Primitives:
+ * Executes deterministic spoken/typed commands in ~1ms on the CPU without calling the GPU VLM,
+ * while routing through the same RiskSound safety gate.
  */
 object InstantGrammar {
   private const val REPEAT_WINDOW_MS = 15_000L
@@ -31,6 +21,18 @@ object InstantGrammar {
     data class TypeDirect(val text: String) : InstantOp
     data object PressEnter : InstantOp
     data class TapElement(val element: DiveElement) : InstantOp
+    data class CopyScreen(
+      val index: Int? = null,
+      val pattern: Scratchpad.CopyPattern = Scratchpad.CopyPattern.ALL,
+      val label: String = "copy",
+    ) : InstantOp
+    data class PasteClipboard(val index: Int? = null) : InstantOp
+    data class ClearField(val index: Int? = null) : InstantOp
+    data class ReplaceField(val text: String, val index: Int? = null) : InstantOp
+    data class LongPressElement(val element: DiveElement) : InstantOp
+    data class ShareContent(val targetApp: String? = null) : InstantOp
+    data class CompoundSearch(val query: String) : InstantOp
+    data class OpenAppDirect(val appQuery: String) : InstantOp
   }
 
   private data class LastRepeatable(
@@ -45,7 +47,10 @@ object InstantGrammar {
     "^(?:(?:can|could|would)\\s+you\\s+(?:please\\s+)?|ek\\s+minute\\s+|please\\s+|kindly\\s+|now\\s+|just\\s+|ok\\s+|okay\\s+|ab\\s+|zara\\s+)+",
     RegexOption.IGNORE_CASE,
   )
-  private val compoundConnector = Regex("\\s+(?:and|then|aur|phir)\\s+", RegexOption.IGNORE_CASE)
+  private val compoundConnector = Regex(
+    "\\s+(?:and\\s+then|aur\\s+phir|and|then|aur|phir|karke|kar\\s+ke)\\s+",
+    RegexOption.IGNORE_CASE,
+  )
   private val bareComposePattern = Regex(
     "^(?:compose(?:\\s+(?:a|an))?(?:\\s+new)?(?:\\s+(?:message|msg|text|sms|chat|email|mail))?|" +
       "(?:write|create|start|open)(?:\\s+(?:a|an))?\\s+new\\s+(?:message|msg|text|sms|chat|email|mail)|" +
@@ -54,6 +59,59 @@ object InstantGrammar {
   )
   private val composeControlPattern = Regex(
     "^(?:compose\\b.*|start\\s+chat\\b.*|new\\s+(?:message|chat|conversation|email|mail)\\b.*|create\\s+message\\b.*)$",
+    RegexOption.IGNORE_CASE,
+  )
+
+  private val copyPrefixRegex = Regex(
+    "^(?:copy)\\s+(?:the\\s+|this\\s+|my\\s+)?(.+)$",
+    RegexOption.IGNORE_CASE,
+  )
+  private val copyHinglishRegex = Regex(
+    "^(?:ye\\s+|is\\s+|mera\\s+)?(.+?)\\s+copy(?:\\s+(?:karo|kar\\s+lo|kar\\s+do|kr))?$",
+    RegexOption.IGNORE_CASE,
+  )
+  private val pasteIndexedRegex = Regex(
+    "^(?:paste)(?:\\s+(?:in|into|on))?\\s+[#\\[<]?(\\d+)[\\]>]?$",
+    RegexOption.IGNORE_CASE,
+  )
+  private val clearIndexedRegex = Regex(
+    "^(?:clear|clear_text)(?:\\s+field)?\\s+[#\\[<]?(\\d+)[\\]>]?$",
+    RegexOption.IGNORE_CASE,
+  )
+  private val replacePrefixRegex = Regex(
+    "^(?:replace(?:\\s+(?:the\\s+|all\\s+)?(?:text|field|input))?\\s+with|change\\s+(?:the\\s+)?text\\s+to|replace_text|replace\\s+[#\\[<]?\\d+[\\]>]?)\\s+(.+)$",
+    RegexOption.IGNORE_CASE,
+  )
+  private val replaceIndexedCmdRegex = Regex(
+    "^(?:replace|replace_text)\\s+[#\\[<]?(\\d+)[\\]>]?\\s+(.+)$",
+    RegexOption.IGNORE_CASE,
+  )
+  private val longPressPrefixRegex = Regex(
+    "^(?:long[_\\s]+press|press\\s+and\\s+hold|hold)(?:\\s+on)?\\s+(.+)$",
+    RegexOption.IGNORE_CASE,
+  )
+  private val longPressHinglishRegex = Regex(
+    "^(.+?)\\s+(?:daba\\s+ke\\s+rakho|long\\s+press\\s+karo|hold\\s+karo)$",
+    RegexOption.IGNORE_CASE,
+  )
+  private val shareTargetPrefixRegex = Regex(
+    "^(?:share(?:\\s+(?:this|it|link|url|text))?\\s+(?:on|to|via|in|with))\\s+(.+)$",
+    RegexOption.IGNORE_CASE,
+  )
+  private val shareTargetHinglishRegex = Regex(
+    "^(.+?)\\s+(?:pe|par|mein)\\s+(?:share\\s+karo|link\\s+bhejo|ye\\s+bhejo)$",
+    RegexOption.IGNORE_CASE,
+  )
+  private val searchPrefixRegex = Regex(
+    "^(?:search(?:\\s+for)?|look\\s+up)\\s+(.+)$",
+    RegexOption.IGNORE_CASE,
+  )
+  private val searchHinglishRegex = Regex(
+    "^(.+?)\\s+(?:search\\s+karo|khojo|dhoondo|dhoondho)$",
+    RegexOption.IGNORE_CASE,
+  )
+  private val explicitOpenAppCmdRegex = Regex(
+    "^(?:open_app|openapp|launch_app|launch)\\s+(.+)$",
     RegexOption.IGNORE_CASE,
   )
 
@@ -99,6 +157,9 @@ object InstantGrammar {
     utterance: String,
     elements: List<DiveElement>,
     focusedField: DiveElement?,
+    isOnHomeLauncher: Boolean = false,
+    foregroundAppLabel: String = "",
+    isLauncherApp: (String) -> Boolean = { false },
   ): InstantOp? {
     var clean = utterance.trim().trimEnd('.', '!', '?').trim()
     clean = fillerPrefix.replaceFirst(clean, "").trim()
@@ -144,6 +205,28 @@ object InstantGrammar {
         return InstantOp.Scroll("right", 1.0f, "swipe right")
       "press enter", "hit enter", "enter", "press return", "submit" ->
         return InstantOp.PressEnter
+      // Issue 2 whole-utterance atomic primitives:
+      "copy", "copy text", "copy this", "copy all", "copy karo", "text copy karo", "ye copy karo" ->
+        return InstantOp.CopyScreen(null, Scratchpad.CopyPattern.ALL, "copy")
+      "copy otp", "copy code", "copy the otp", "copy verification code", "copy security code",
+      "otp copy", "otp copy karo", "code copy karo" ->
+        return InstantOp.CopyScreen(null, Scratchpad.CopyPattern.OTP, "copy otp")
+      "copy link", "copy url", "copy the link", "copy website", "link copy", "link copy karo", "url copy karo" ->
+        return InstantOp.CopyScreen(null, Scratchpad.CopyPattern.LINK, "copy link")
+      "copy email", "copy email address", "email copy karo" ->
+        return InstantOp.CopyScreen(null, Scratchpad.CopyPattern.EMAIL, "copy email")
+      "copy phone", "copy phone number", "copy mobile number", "copy number",
+      "number copy karo", "phone number copy karo" ->
+        return InstantOp.CopyScreen(null, Scratchpad.CopyPattern.PHONE, "copy phone")
+      "paste", "paste here", "paste it", "paste text", "paste karo", "yahan paste karo" ->
+        return InstantOp.PasteClipboard(null)
+      "clear", "clear text", "clear field", "clear input", "clear search", "clear box",
+      "delete all text", "erase text", "saaf karo", "text saaf karo", "text mitao", "sab mitao" ->
+        if (focusedField != null || elements.any { it.editable }) {
+          return InstantOp.ClearField(null)
+        }
+      "share", "share this", "share link", "share url", "share karo", "link share karo" ->
+        return InstantOp.ShareContent(null)
     }
 
     // 2. Freefall stateful 15s repeat: "again" / "a little more"
@@ -173,7 +256,7 @@ object InstantGrammar {
       }
     }
 
-    // Compound instructions ("tap X and type Y") belong to AgentLoop / UI-Engram.
+    // Compound instructions ("tap X and type Y") belong to CommandChainRunner / AgentLoop.
     if (compoundConnector.containsMatchIn(clean)) return null
 
     // 2b. Bare "compose" / "compose a new message" -> tap visible Compose FAB in 1ms and stop!
@@ -185,11 +268,88 @@ object InstantGrammar {
       if (composeBtn != null) return InstantOp.TapElement(composeBtn)
     }
 
+    // 2c. Explicit `open_app <App>` / `launch <App>`
+    explicitOpenAppCmdRegex.matchEntire(clean)?.let { m ->
+      val appTarget = ControlService.cleanAppQuery(m.groupValues[1])
+      if (appTarget.isNotEmpty()) return InstantOp.OpenAppDirect(appTarget)
+    }
+
+    // 2d. Indexed or pattern Copy / Paste / Clear / Replace / Share / LongPress / Compound Search
+    pasteIndexedRegex.matchEntire(clean)?.let { m ->
+      val idx = m.groupValues[1].toIntOrNull()
+      if (idx != null && idx >= 1) return InstantOp.PasteClipboard(idx)
+    }
+    clearIndexedRegex.matchEntire(clean)?.let { m ->
+      val idx = m.groupValues[1].toIntOrNull()
+      if (idx != null && idx >= 1) return InstantOp.ClearField(idx)
+    }
+    replaceIndexedCmdRegex.matchEntire(clean)?.let { m ->
+      val idx = m.groupValues[1].toIntOrNull()
+      val text = m.groupValues[2].trim().trim('"', '\'', '\u201c', '\u201d')
+      if (idx != null && idx >= 1 && text.isNotEmpty()) return InstantOp.ReplaceField(text, idx)
+    }
+    replacePrefixRegex.matchEntire(clean)?.let { m ->
+      val text = m.groupValues[1].trim().trim('"', '\'', '\u201c', '\u201d')
+      if (text.isNotEmpty() && (focusedField != null || elements.any { it.editable })) {
+        return InstantOp.ReplaceField(text, null)
+      }
+    }
+
+    val copyTargetRaw = copyPrefixRegex.matchEntire(clean)?.groupValues?.get(1)
+      ?: copyHinglishRegex.matchEntire(clean)?.groupValues?.get(1)
+    if (copyTargetRaw != null) {
+      val trimmedTarget = copyTargetRaw.trim().trim('"', '\'', '\u201c', '\u201d')
+      val asIndex = trimmedTarget.removePrefix("#").toIntOrNull()
+      if (asIndex != null && asIndex >= 1) {
+        return InstantOp.CopyScreen(index = asIndex, pattern = Scratchpad.CopyPattern.ALL, label = "copy #$asIndex")
+      }
+      val pat = Scratchpad.parsePatternKeyword(trimmedTarget)
+      if (pat != Scratchpad.CopyPattern.ALL) {
+        return InstantOp.CopyScreen(index = null, pattern = pat, label = "copy ${pat.name.lowercase()}")
+      }
+      if (trimmedTarget.lowercase() in setOf("text", "this", "all", "everything", "message")) {
+        return InstantOp.CopyScreen(index = null, pattern = Scratchpad.CopyPattern.ALL, label = "copy")
+      }
+      matchSingleVisibleElement(trimmedTarget, elements)?.let { el ->
+        return InstantOp.CopyScreen(index = el.index, pattern = Scratchpad.CopyPattern.ALL, label = "copy \"${el.label}\"")
+      }
+    }
+
+    val shareAppRaw = shareTargetPrefixRegex.matchEntire(clean)?.groupValues?.get(1)
+      ?: shareTargetHinglishRegex.matchEntire(clean)?.groupValues?.get(1)
+    if (shareAppRaw != null) {
+      val appName = ControlService.cleanAppQuery(shareAppRaw)
+      if (appName.isNotEmpty()) return InstantOp.ShareContent(appName)
+    }
+
+    val longPressRaw = longPressPrefixRegex.matchEntire(clean)?.groupValues?.get(1)
+      ?: longPressHinglishRegex.matchEntire(clean)?.groupValues?.get(1)
+    if (longPressRaw != null && elements.isNotEmpty()) {
+      val trimmedTarget = longPressRaw.trim().trim('"', '\'', '\u201c', '\u201d')
+      val asIndex = trimmedTarget.removePrefix("#").toIntOrNull()
+      if (asIndex != null && asIndex >= 1) {
+        elements.firstOrNull { it.index == asIndex }?.let { return InstantOp.LongPressElement(it) }
+      }
+      matchSingleVisibleElement(trimmedTarget, elements)?.let { return InstantOp.LongPressElement(it) }
+    }
+
+    val searchQueryRaw = searchPrefixRegex.matchEntire(clean)?.groupValues?.get(1)
+      ?: searchHinglishRegex.matchEntire(clean)?.groupValues?.get(1)
+    if (searchQueryRaw != null) {
+      val q = searchQueryRaw.trim().trim('"', '\'', '\u201c', '\u201d')
+      val hasSearchUi = focusedField != null ||
+        ControlService.findBestSearchControl(elements) != null ||
+        InAppTabResolver.findBestInAppControl("search", elements, foregroundAppLabel) != null
+      if (q.isNotEmpty() && hasSearchUi) {
+        return InstantOp.CompoundSearch(q)
+      }
+    }
+
     // 3. Direct 1ms "type <text>" (or "type message <text>") when a field is already focused on screen
     val typeMatch = Regex(
       "^(?:type|write|input)(?:\\s+(?:a\\s+|the\\s+)?(?:message|text)(?=\\s+\\S))?\\s+(.+)$",
       RegexOption.IGNORE_CASE,
-    ).matchEntire(clean)
+    ).matchEntire(clean) ?: Regex("^(.+?)\\s+likho$", RegexOption.IGNORE_CASE).matchEntire(clean)
     if (typeMatch != null && focusedField != null) {
       val payload = typeMatch.groupValues[1].trim().trim('"', '\'', '\u201c', '\u201d')
       if (payload.isNotEmpty() && !payload.equals("message", ignoreCase = true)) {
@@ -198,51 +358,92 @@ object InstantGrammar {
     }
 
     // 4. Direct 1ms "tap <visible label>" when unambiguously present on the live screen.
-    // Strip leading articles/verbs (including Hinglish) and trailing UI filler nouns
-    // so phrases like "choose Connections menu item" or "dabao Connections row" hit Tier 0.
     val tapMatch = Regex("^(?:tap|click|press|select|choose|dabao|daba|chuno)(?:\\s+on)?\\s+(.+)$", RegexOption.IGNORE_CASE)
       .matchEntire(clean)
     if (tapMatch != null && elements.isNotEmpty()) {
-      var targetRaw = tapMatch.groupValues[1].trim().trim('"', '\'', '\u201c', '\u201d')
-        .replace(Regex("^(?:the\\s+|a\\s+|an\\s+)", RegexOption.IGNORE_CASE), "")
-        .trim()
-      // Repeatedly strip trailing filler nouns ("menu item", "settings option", "row", "button", "tab")
-      val trailingFiller = Regex(
-        "\\s+(?:menu|button|btn|option|tab|row|item|control|icon|link|tile|card|switch|toggle|settings|setting|entry)$",
-        RegexOption.IGNORE_CASE,
-      )
-      var prevLen = -1
-      while (targetRaw.length != prevLen && targetRaw.contains(' ')) {
-        prevLen = targetRaw.length
-        targetRaw = trailingFiller.replaceFirst(targetRaw, "").trim()
+      matchSingleVisibleElement(tapMatch.groupValues[1], elements)?.let {
+        return InstantOp.TapElement(it)
       }
-      val q = normalizeLabel(targetRaw)
-      if (q.length >= 2) {
-        val scored = elements.filter { it.enabled && it.label.isNotBlank() }.mapNotNull { el ->
-          val full = normalizeLabel(el.label)
-          val title = normalizeLabel(el.label.substringBefore(" \u00B7 "))
-          val baseScore = when {
-            title == q || full == q -> 120
-            title.startsWith(q) && q.length >= 3 -> 95
-            full.contains(q) && q.length >= 4 -> 72
-            else -> 0
-          }
-          if (baseScore == 0) null
-          else el to (baseScore + if (el.actionable) 20 else 0)
-        }.sortedByDescending { it.second }
+      InAppTabResolver.findBestInAppControl(tapMatch.groupValues[1], elements, foregroundAppLabel)?.let {
+        return InstantOp.TapElement(it.first)
+      }
+    }
 
-        val best = scored.firstOrNull()
-        val runnerUp = scored.getOrNull(1)
-        if (best != null && best.second >= 92 &&
-          (runnerUp == null || best.second > runnerUp.second ||
-            best.first.label.equals(runnerUp.first.label, true))
-        ) {
-          return InstantOp.TapElement(best.first)
+    // 5. Issue 1 Strict 3-Level Priority ("Messages dikhao", "go to chats", "open bapu zimidar"):
+    //    Level 1: Current screen ALWAYS wins inside any non-launcher app.
+    //    Level 2: View-here verbs ("dikhao", "dekho", "show", "check", "go to") stay in-app
+    //             unless on Home Launcher, or zero message controls/unread badges, or "app" spoken.
+    //    Level 3: Concept synonyms ("messages" <-> "Inbox", "Chats", "Direct", viewId `dm`) apply in-app.
+    val inAppIntent = InAppTabResolver.parseInAppIntent(clean)
+    if (inAppIntent != null) {
+      if (!isOnHomeLauncher && !inAppIntent.explicitlyMentionsApp && elements.isNotEmpty()) {
+        val inAppHit = InAppTabResolver.findBestInAppControl(
+          targetQuery = inAppIntent.targetQuery,
+          elements = elements,
+          foregroundAppLabel = foregroundAppLabel,
+        )
+        if (inAppHit != null) {
+          return InstantOp.TapElement(inAppHit.first)
         }
+      }
+      val canLeaveApp = InAppTabResolver.mayLaunchExternalApp(
+        utterance = clean,
+        isOnHomeLauncher = isOnHomeLauncher,
+        elementsOnScreen = elements,
+        foregroundAppLabel = foregroundAppLabel,
+      )
+      if (canLeaveApp && isLauncherApp(inAppIntent.targetQuery)) {
+        return InstantOp.OpenAppDirect(inAppIntent.targetQuery)
       }
     }
 
     return null
+  }
+
+  private fun matchSingleVisibleElement(
+    rawTarget: String,
+    elements: List<DiveElement>,
+    minAcceptScore: Int = 92,
+    minMargin: Int = 1,
+  ): DiveElement? {
+    var targetRaw = rawTarget.trim().trim('"', '\'', '\u201c', '\u201d')
+      .replace(Regex("^(?:the\\s+|a\\s+|an\\s+)", RegexOption.IGNORE_CASE), "")
+      .trim()
+    val trailingFiller = Regex(
+      "\\s+(?:menu|button|btn|option|tab|row|item|control|icon|link|tile|card|switch|toggle|settings|setting|entry)$",
+      RegexOption.IGNORE_CASE,
+    )
+    var prevLen = -1
+    while (targetRaw.length != prevLen && targetRaw.contains(' ')) {
+      prevLen = targetRaw.length
+      targetRaw = trailingFiller.replaceFirst(targetRaw, "").trim()
+    }
+    val q = normalizeLabel(targetRaw)
+    if (q.length < 2) return null
+
+    val scored = elements.filter { it.enabled && it.label.isNotBlank() }.mapNotNull { el ->
+      val full = normalizeLabel(el.label)
+      val title = normalizeLabel(el.label.substringBefore(" \u00B7 "))
+      val baseScore = when {
+        title == q || full == q -> 120
+        title.startsWith(q) && q.length >= 3 -> 95
+        full.contains(q) && q.length >= 4 -> 72
+        else -> 0
+      }
+      if (baseScore == 0) null
+      else el to (baseScore + if (el.actionable) 20 else 0)
+    }.sortedByDescending { it.second }
+
+    val best = scored.firstOrNull() ?: return null
+    val runnerUp = scored.getOrNull(1)
+    if (best.second < minAcceptScore) return null
+    if (runnerUp != null &&
+      best.second - runnerUp.second < minMargin &&
+      !best.first.label.equals(runnerUp.first.label, true)
+    ) {
+      return null
+    }
+    return best.first
   }
 
   /**
@@ -254,6 +455,8 @@ object InstantGrammar {
     utterance: String,
     elements: List<DiveElement>,
     focusedField: DiveElement?,
+    isOnHomeLauncher: Boolean = false,
+    foregroundAppLabel: String = "",
   ): Int {
     var clean = utterance.trim().trimEnd('.', '!', '?').trim()
     clean = fillerPrefix.replaceFirst(clean, "").trim()
@@ -278,7 +481,10 @@ object InstantGrammar {
       "scroll to top", "scroll to the top", "scroll to the top of the page",
       "scroll to top of page", "scroll to the top of page", "scroll all the way up",
       "go to top", "go to the top", "go to the top of the page", "sabse upar",
-      "swipe left", "swipe right", "press enter", "hit enter", "press return", "submit" ->
+      "swipe left", "swipe right", "press enter", "hit enter", "press return", "submit",
+      "copy otp", "copy code", "copy link", "copy url", "copy email", "copy phone number",
+      "otp copy karo", "link copy karo", "paste", "paste here", "paste karo",
+      "clear text", "clear field", "saaf karo", "text mitao" ->
         return 140
     }
 
@@ -300,41 +506,15 @@ object InstantGrammar {
     val tapMatch = Regex("^(?:tap|click|press|select|choose|dabao|daba|chuno)(?:\\s+on)?\\s+(.+)$", RegexOption.IGNORE_CASE)
       .matchEntire(clean)
     if (tapMatch != null && elements.isNotEmpty()) {
-      var targetRaw = tapMatch.groupValues[1].trim().trim('"', '\'', '\u201c', '\u201d')
-        .replace(Regex("^(?:the\\s+|a\\s+|an\\s+)", RegexOption.IGNORE_CASE), "")
-        .trim()
-      val trailingFiller = Regex(
-        "\\s+(?:menu|button|btn|option|tab|row|item|control|icon|link|tile|card|switch|toggle|settings|setting|entry)$",
-        RegexOption.IGNORE_CASE,
-      )
-      var prevLen = -1
-      while (targetRaw.length != prevLen && targetRaw.contains(' ')) {
-        prevLen = targetRaw.length
-        targetRaw = trailingFiller.replaceFirst(targetRaw, "").trim()
-      }
-      val q = normalizeLabel(targetRaw)
-      if (q.length >= 2) {
-        val scored = elements.filter { it.enabled && it.label.isNotBlank() }.mapNotNull { el ->
-          val full = normalizeLabel(el.label)
-          val title = normalizeLabel(el.label.substringBefore(" \u00B7 "))
-          val baseScore = when {
-            title == q || full == q -> 120
-            title.startsWith(q) && q.length >= 3 -> 95
-            full.contains(q) && q.length >= 4 -> 72
-            else -> 0
-          }
-          if (baseScore == 0) null
-          else el to (baseScore + if (el.actionable) 20 else 0)
-        }.sortedByDescending { it.second }
+      val hit = matchSingleVisibleElement(tapMatch.groupValues[1], elements, minAcceptScore = 120, minMargin = 20)
+      if (hit != null) return 140
+    }
 
-        val best = scored.firstOrNull()
-        val runnerUp = scored.getOrNull(1)
-        if (best != null && best.second >= 120 &&
-          (runnerUp == null || best.second - runnerUp.second >= 20 ||
-            best.first.label.equals(runnerUp.first.label, true))
-        ) {
-          return best.second
-        }
+    if (!isOnHomeLauncher && elements.isNotEmpty()) {
+      val inAppIntent = InAppTabResolver.parseInAppIntent(clean)
+      if (inAppIntent != null && !inAppIntent.explicitlyMentionsApp) {
+        val hit = InAppTabResolver.findBestInAppControl(inAppIntent.targetQuery, elements, foregroundAppLabel)
+        if (hit != null && hit.second >= 120) return hit.second
       }
     }
 

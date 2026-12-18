@@ -74,9 +74,10 @@ class ChainQueueState<T> {
  * Process-scoped persistent audio command chainer + Freefall early-utterance coordinator:
  * 1. Say wake word once -> opens a rolling 30s wake-free Chain Session.
  * 2. Early voice pass: mid-speech pause can dispatch early; continuation strips prefix cleanly.
- * 3. Keep talking while commands execute -> follow-up commands queue in FIFO order.
- * 4. Missed step automatically halts and clears downstream queued commands instead of misfiring.
- * 5. Hard Stop immediately aborts native LiteRT-LM generation, clears the queue, resets TaskMemory,
+ * 3. Cross-app connector splitting (`"OTP copy karke Chrome mein paste karo"` -> FIFO atomic steps).
+ * 4. Keep talking while commands execute -> follow-up commands queue in FIFO order.
+ * 5. Missed step automatically halts and clears downstream queued commands instead of misfiring.
+ * 6. Hard Stop immediately aborts native LiteRT-LM generation, clears the queue, resets TaskMemory,
  *    and flushes pending recognizer partials.
  */
 object CommandChainRunner {
@@ -138,14 +139,196 @@ object CommandChainRunner {
   )
 
   private val chainCommandWord = Regex(
-    "\\b(?:open|launch|start|go|visit|browse|navigate|tap|click|press|select|choose|" +
+    "\\b(?:open|open_app|launch|start|go|visit|browse|navigate|tap|click|press|select|choose|" +
       "type|write|enter|input|send|message|text|reply|post|tweet|submit|search|find|look|" +
+      "copy|paste|clear|replace|hold|long_press|share|" +
       "turn|enable|disable|toggle|switch|scroll|swipe|up|down|left|right|bottom|top|" +
       "back|home|recents|recent|switcher|overview|close|check|show|read|play|pause|call|" +
-      "set|delete|remove|clear|next|done|stop|cancel|wait|again|repeat|more|" +
-      "karo|kr|kholo|khol|bhejo|bhej|likho|dabao|chalo|band|wapas|peeche|neeche|upar)\\b",
+      "set|delete|remove|next|done|stop|cancel|wait|again|repeat|more|" +
+      "karo|kr|kholo|khol|bhejo|bhej|likho|dabao|chalo|band|wapas|peeche|neeche|upar|" +
+      "dikhao|dekho|saaf|mitao|khojo|dhoondo|dhoondho|karke)\\b",
     RegexOption.IGNORE_CASE,
   )
+
+  private val literalTextTailVerb = Regex(
+    "\\b(?:saying|type|write|input|likho|replace\\s+with)\\b",
+    RegexOption.IGNORE_CASE,
+  )
+  private val dailyFlowTriggerRegex = Regex(
+    "\\b(?:copy|paste|clear|replace|share|karke|kar\\s+ke|aur\\s+phir|and\\s+then|phir|aur|" +
+      "dikhao|dekho|saaf|mitao|mein\\s+paste|paste\\s+in|pe\\s+bhejo|par\\s+bhejo)\\b",
+    RegexOption.IGNORE_CASE,
+  )
+  private val uiFieldTargetWords = setOf(
+    "field", "box", "bar", "input", "here", "yahan", "it", "this", "that",
+    "text", "search", "address", "url", "message", "chat",
+  )
+
+  /**
+   * Issue 2 Cross-App Workflow Splitter:
+   * Splits multi-step sentences at connector words (`"karke"`, `"kar ke"`, `"aur phir"`,
+   * `"and then"`, `"phir"`, `"then"`, `"aur"`, `"and"`) when outside quotes and when both
+   * sides contain action verbs, and expands cross-app shorthands like:
+   * - `"OTP copy karke Chrome mein paste karo"` -> `["copy otp", "open_app Chrome", "paste"]`
+   * - `"copy link and paste in WhatsApp"` -> `["copy link", "open_app WhatsApp", "paste"]`
+   * - `"link copy karo aur WhatsApp pe bhejo"` -> `["copy link", "share WhatsApp"]`
+   */
+  fun splitCrossAppWorkflow(rawInstruction: String): List<String> {
+    val trimmed = rawInstruction.trim()
+    if (trimmed.isEmpty()) return emptyList()
+
+    if (!dailyFlowTriggerRegex.containsMatchIn(trimmed)) {
+      return expandSingleCrossAppClause(trimmed)?.takeIf { it.size > 1 } ?: listOf(trimmed)
+    }
+
+    val rawParts = splitOutsideQuotesOnConnectors(trimmed)
+    if (rawParts.size <= 1) {
+      return expandSingleCrossAppClause(trimmed) ?: listOf(trimmed)
+    }
+
+    val out = ArrayList<String>(rawParts.size + 2)
+    for (part in rawParts) {
+      val normalized = normalizeSplitClause(part)
+      if (normalized.isEmpty()) continue
+      val expanded = expandSingleCrossAppClause(normalized)
+      if (expanded != null) {
+        out.addAll(expanded)
+      } else {
+        out.add(normalized)
+      }
+    }
+    return if (out.isEmpty()) listOf(trimmed) else out
+  }
+
+  private fun splitOutsideQuotesOnConnectors(input: String): List<String> {
+    val connectorRegex = Regex(
+      "\\s+(?:aur\\s+phir|and\\s+then|kar\\s+ke|karke|phir|then|aur|and)\\s+",
+      RegexOption.IGNORE_CASE,
+    )
+    // Track quote spans so connectors inside "..." or '...' are never split.
+    val quoteRanges = ArrayList<IntRange>()
+    var quoteStart = -1
+    var quoteChar = ' '
+    var i = 0
+    while (i < input.length) {
+      val ch = input[i]
+      if (ch == '\\') { i += 2; continue }
+      if (quoteStart < 0 && (ch == '"' || ch == '\'' || ch == '\u201c')) {
+        quoteStart = i
+        quoteChar = if (ch == '\u201c') '\u201d' else ch
+      } else if (quoteStart >= 0 && ch == quoteChar) {
+        quoteRanges.add(quoteStart..i)
+        quoteStart = -1
+      }
+      i++
+    }
+
+    val splitPoints = ArrayList<IntRange>()
+    for (m in connectorRegex.findAll(input)) {
+      val r = m.range
+      if (quoteRanges.any { r.first >= it.first && r.last <= it.last }) continue
+      val token = m.value.trim().lowercase()
+      val leftSlice = input.substring(0, r.first).trim()
+      val rightSlice = input.substring(r.last + 1).trim()
+      if (leftSlice.isEmpty() || rightSlice.isEmpty()) continue
+
+      val isKarke = token == "karke" || token == "kar ke"
+      val leftHasVerb = isKarke || chainCommandWord.containsMatchIn(leftSlice)
+      val rightHasVerb = chainCommandWord.containsMatchIn(rightSlice)
+      if (!leftHasVerb || !rightHasVerb) continue
+
+      // Do not split "type hello and world" where right-hand side does not lead with a verb
+      // after a literal typing verb on the left.
+      if ((token == "and" || token == "aur") && literalTextTailVerb.containsMatchIn(leftSlice)) {
+        val rightFirstWord = rightSlice.trimStart('"', '\'').substringBefore(' ').lowercase()
+        val rightStartsVerb = chainCommandWord.matches(rightFirstWord)
+        if (!rightStartsVerb && !rightSlice.contains(" mein ", ignoreCase = true)) continue
+      }
+
+      splitPoints.add(r)
+    }
+
+    if (splitPoints.isEmpty()) return listOf(input)
+    val parts = ArrayList<String>(splitPoints.size + 1)
+    var cursor = 0
+    for (sp in splitPoints) {
+      parts.add(input.substring(cursor, sp.first).trim())
+      cursor = sp.last + 1
+    }
+    parts.add(input.substring(cursor).trim())
+    return parts.filter { it.isNotEmpty() }
+  }
+
+  private fun normalizeSplitClause(clause: String): String {
+    val c = clause.trim().trim(',', ';').trim()
+    if (c.isEmpty()) return ""
+    // Convert Hinglish "OTP copy" / "link copy" left-hand stem of "... copy karke" into "copy <target>"
+    val stemCopy = Regex("^(?:ye\\s+|is\\s+)?(.+?)\\s+copy(?:\\s+(?:karo|kar|kr))?$", RegexOption.IGNORE_CASE)
+      .matchEntire(c)
+    if (stemCopy != null) {
+      val target = stemCopy.groupValues[1].trim()
+      val pat = Scratchpad.parsePatternKeyword(target)
+      return if (pat != Scratchpad.CopyPattern.ALL) {
+        "copy ${pat.name.lowercase()}"
+      } else if (target.lowercase() in setOf("text", "ye", "this", "all")) {
+        "copy"
+      } else {
+        "copy $target"
+      }
+    }
+    return c
+  }
+
+  private fun isUiFieldNoun(target: String): Boolean {
+    val words = target.trim().lowercase().split(Regex("\\s+")).filter { it.isNotEmpty() }
+    if (words.isEmpty()) return true
+    return words.last() in uiFieldTargetWords || words.first() in setOf("this", "that", "here", "yahan", "is")
+  }
+
+  private fun expandSingleCrossAppClause(clause: String): List<String>? {
+    val c = clause.trim().trimEnd('.', '!', '?').trim()
+    // 1. "<App> mein/pe/par paste [karo]"
+    Regex("^(.+?)\\s+(?:mein|me|pe|par)\\s+paste(?:\\s+(?:karo|kar\\s+do|kr))?$", RegexOption.IGNORE_CASE)
+      .matchEntire(c)?.let { m ->
+        val app = ControlService.cleanAppQuery(m.groupValues[1])
+        if (app.isNotEmpty() && !isUiFieldNoun(app)) {
+          return listOf("open_app $app", "paste")
+        }
+      }
+
+    // 2. "paste [it/this] in/into <App>"
+    Regex("^paste(?:\\s+(?:it|this|text|otp|code|link))?\\s+(?:in|into)\\s+(.+)$", RegexOption.IGNORE_CASE)
+      .matchEntire(c)?.let { m ->
+        val rawTarget = m.groupValues[1].trim()
+        if (!rawTarget.matches(Regex("^[#\\[<]?\\d+[\\]>]?$"))) {
+          val app = ControlService.cleanAppQuery(rawTarget)
+          if (app.isNotEmpty() && !isUiFieldNoun(app)) {
+            return listOf("open_app $app", "paste")
+          }
+        }
+      }
+
+    // 3. "<App> pe/par/mein bhejo / share karo" (when sharing Scratchpad/link to target app)
+    Regex("^(.+?)\\s+(?:pe|par|mein)\\s+(?:bhejo|bhej\\s+do|share\\s+karo)$", RegexOption.IGNORE_CASE)
+      .matchEntire(c)?.let { m ->
+        val app = ControlService.cleanAppQuery(m.groupValues[1])
+        if (app.isNotEmpty() && !isUiFieldNoun(app)) {
+          return listOf("share $app")
+        }
+      }
+
+    // 4. "<App> mein <query> search karo"
+    Regex("^(.+?)\\s+(?:mein|me)\\s+(.+?)\\s+(?:search\\s+karo|khojo|dhoondo|dhoondho)$", RegexOption.IGNORE_CASE)
+      .matchEntire(c)?.let { m ->
+        val app = ControlService.cleanAppQuery(m.groupValues[1])
+        val query = m.groupValues[2].trim()
+        if (app.isNotEmpty() && query.isNotEmpty() && !isUiFieldNoun(app)) {
+          return listOf("open_app $app", "search $query")
+        }
+      }
+
+    return null
+  }
 
   fun isChainWindowOpen(): Boolean {
     val now = SystemClock.elapsedRealtime()
@@ -273,7 +456,8 @@ object CommandChainRunner {
     if (!canEarlyDispatch(rawCommand)) return DEFAULT_PARTIAL_PAUSE_MS
     val els = snapshot?.elements.orEmpty()
     val focused = snapshot?.focused
-    if (InstantGrammar.previewConfidenceScore(rawCommand, els, focused) >= PARTIAL_MATCH_MIN_SCORE) {
+    val onHome = ControlService.isHomeLauncherPackage(snapshot?.pkg)
+    if (InstantGrammar.previewConfidenceScore(rawCommand, els, focused, isOnHomeLauncher = onHome) >= PARTIAL_MATCH_MIN_SCORE) {
       return FAST_PARTIAL_PAUSE_MS
     }
     if (snapshot != null && els.isNotEmpty() &&
@@ -297,16 +481,19 @@ object CommandChainRunner {
     val norm = normalizePhrase(rawCommand)
     if (norm.isEmpty()) return false
     if (norm in repeatPhrases) return true
+    if (norm in setOf("paste", "copy", "share", "clear")) return true
     if (AgentLoop.localCommand(rawCommand) != AgentLoop.Companion.LocalCmd.None) return true
     val words = norm.split(' ').filter { it.isNotEmpty() }
     val tail = words.lastOrNull().orEmpty()
     val incompleteTails = setOf(
-      "and", "then", "aur", "phir", "to", "on", "for", "the", "a", "an", "of", "in",
+      "and", "then", "aur", "phir", "karke", "mein", "pe", "par",
+      "to", "on", "for", "the", "a", "an", "of", "in",
       "at", "with", "into", "from", "by", "as",
       "open", "tap", "click", "type", "send", "scroll", "swipe",
       "navigate", "search", "select", "choose", "press", "find", "look",
       "visit", "browse", "launch", "start", "go", "write", "enter", "input",
       "message", "text", "reply", "post", "turn", "enable", "disable", "toggle", "switch",
+      "copy", "replace", "hold",
       "kholo", "khol", "bhejo", "bhej", "likho", "dabao",
     )
     if (tail in incompleteTails) {
@@ -400,12 +587,12 @@ object CommandChainRunner {
       if (norm == supersedeEarlyNorm) return
       if (norm.startsWith("$supersedeEarlyNorm ")) {
         val tailWords = norm.removePrefix(supersedeEarlyNorm).trim()
-          .replace(Regex("^(?:and|then|aur|phir)\\s+"), "").trim()
+          .replace(Regex("^(?:and|then|aur|phir|karke)\\s+"), "").trim()
         if (tailWords.isEmpty()) return
         val approxCut = instruction.length - tailWords.length
         instruction = if (approxCut in 1 until instruction.length) {
           instruction.substring(approxCut).trim()
-            .replace(Regex("^(?:and|then|aur|phir)\\s+", RegexOption.IGNORE_CASE), "").trim()
+            .replace(Regex("^(?:and|then|aur|phir|karke)\\s+", RegexOption.IGNORE_CASE), "").trim()
         } else tailWords
         norm = normalizePhrase(instruction)
         if (norm.isEmpty()) return
@@ -433,11 +620,16 @@ object CommandChainRunner {
 
     if (fromVoice) openChainWindow(justWoke = false)
 
-    val localCmd = AgentLoop.localCommand(instruction)
+    val steps = splitCrossAppWorkflow(instruction)
+    if (steps.size > 1) {
+      Log.i(TAG, "split cross-app workflow into ${steps.size} steps: $steps")
+    }
+
+    val localCmd = if (steps.size == 1) AgentLoop.localCommand(steps.first()) else AgentLoop.Companion.LocalCmd.None
     val isTier0NavPreempt = localCmd == AgentLoop.Companion.LocalCmd.Home ||
       localCmd == AgentLoop.Companion.LocalCmd.Back ||
       localCmd == AgentLoop.Companion.LocalCmd.Recents
-    val isExplicitCorrection = TaskMemory.isCorrection(instruction)
+    val isExplicitCorrection = steps.size == 1 && TaskMemory.isCorrection(steps.first())
     var position = 0
     var needWorker = false
     var jobToCancel: Job? = null
@@ -449,7 +641,7 @@ object CommandChainRunner {
       // multiple chained commands are already queued ahead in a multi-step sequence.
       val preempt = isExplicitCorrection || (isTier0NavPreempt && queueState.size() == 0)
       if (preempt && running) {
-        val (cleared, nextEpoch) = queueState.preemptWith(QueuedCommand(instruction, now))
+        val (cleared, nextEpoch) = queueState.preemptWith(QueuedCommand(steps.first(), now))
         epochCounter.set(nextEpoch)
         preemptedCount = cleared
         currentLoop?.stopped = true
@@ -458,7 +650,9 @@ object CommandChainRunner {
         position = 1
         needWorker = true
       } else {
-        position = queueState.enqueue(QueuedCommand(instruction, now))
+        for (step in steps) {
+          position = queueState.enqueue(QueuedCommand(step, now))
+        }
         if (!running) {
           needWorker = true
         }
@@ -477,7 +671,7 @@ object CommandChainRunner {
     }
 
     if (!needWorker && position >= 1) {
-      emitLog("\u26D3 queued (#$position): $instruction")
+      emitLog("\u26D3 queued (#$position): ${steps.joinToString(" -> ")}")
       VoiceBus.notifyChanged()
       DiveWidgetProvider.refresh(app)
       return
