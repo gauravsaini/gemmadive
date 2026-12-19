@@ -1279,18 +1279,31 @@ class AgentLoop(
               StepOutcome(true, false, false, 2, targetEl)
             }
             is DiveAction.OpenApp -> {
-              log("requesting open_app: ${a.app}")
-              if (!confirmOpen(a.app)) {
-                history.add("open_app \"${a.app}\" -> cancelled by user")
-                log("open cancelled")
+              val curFgPkg = control.foregroundPackage().orEmpty()
+              val curFgLabel = try { control.foregroundLabel() } catch (_: Exception) { "" }
+              val targetPkg = control.findLauncherAppPackage(a.app)
+              if (!control.isForegroundHomeLauncher() && isRedundantSameAppLaunch(a.app, curFgPkg, curFgLabel, effective, targetPkg)) {
+                failedHere.add(key)
+                history.add("open_app \"${a.app}\" -> blocked (already open; pick the target app matching the instruction)")
+                if (note.isEmpty()) {
+                  note = "Note: \"$curFgLabel\" is already open. Pick a DIFFERENT app from Installed apps matching \"$effective\"."
+                }
+                log(history.last())
                 StepOutcome(false, false, false, currentTrust, null)
               } else {
-                val ok = control.openApp(a.app)
-                actions++
-                history.add("open_app \"${a.app}\" -> ${if (ok) "ok" else "failed"}")
-                if (!ok) failedHere.add(key)
-                log(history.last())
-                StepOutcome(ok, ok, false, 2, null)
+                log("requesting open_app: ${a.app}")
+                if (!confirmOpen(a.app)) {
+                  history.add("open_app \"${a.app}\" -> cancelled by user")
+                  log("open cancelled")
+                  StepOutcome(false, false, false, currentTrust, null)
+                } else {
+                  val ok = control.openApp(a.app)
+                  actions++
+                  history.add("open_app \"${a.app}\" -> ${if (ok) "ok" else "failed"}")
+                  if (!ok) failedHere.add(key)
+                  log(history.last())
+                  StepOutcome(ok, ok, false, 2, null)
+                }
               }
             }
             is DiveAction.Open -> {
@@ -1472,7 +1485,7 @@ class AgentLoop(
           effective.length <= 40 && effective.split(Regex("\\s+")).size <= 6 &&
           (onHomeLauncherNow || els.count { it.actionable } >= 2 || inWebBrowserNow)
         val installedAppsForPrompt = if (onHomeLauncherNow || shortMultilingualTextCandidate || (calls == 0 && taskUrl == null && effective.length <= 48)) {
-          control.installedAppLabelsCsv(55)
+          control.installedAppLabelsCsv(80, excludePkg = if (onHomeLauncherNow) null else pkg)
         } else ""
 
         if (!hasL1Candidate && !shortMultilingualTextCandidate && pendingOpticalZoomCenter == null) {
@@ -1882,7 +1895,7 @@ class AgentLoop(
             val nowFocusB = control.focusedEditable()
             val acquiredEditableFocusB = (fa != null && firstTarget?.editable == true && nowFocusB != null) ||
               (focusedField == null && nowFocusB != null)
-            val uiAdvancedB = afterSigB != batchBeforeSig || acquiredEditableFocusB || homeAlreadyHere || (terminalSingle && fa is DiveAction.OpenApp)
+            val uiAdvancedB = afterSigB != batchBeforeSig || acquiredEditableFocusB || homeAlreadyHere || (terminalSingle && fa is DiveAction.OpenApp && afterPkgB != pkg)
             LifecycleFlightRecorder.annotateLatestActionDiff(
               uiDiff = "pkg:${pkg.substringAfterLast('.')}->${afterPkgB.substringAfterLast('.')} uiChanged=${afterSigB != batchBeforeSig} focus=${nowFocusB?.label ?: "none"}",
               settleMs = settleElapsed,
@@ -2236,7 +2249,7 @@ class AgentLoop(
             uiDiff = "pkg:${pkg.substringAfterLast('.')}->${afterPkgC.substringAfterLast('.')} uiChanged=${afterSigC != batchBeforeSig} focus=${nowFocusC?.label ?: "none"}",
             settleMs = settleElapsed,
           )
-          if (afterSigC != batchBeforeSig || acquiredEditableFocusC || homeAlreadyHere || (terminalSingle && fa is DiveAction.OpenApp)) {
+          if (afterSigC != batchBeforeSig || acquiredEditableFocusC || homeAlreadyHere || (terminalSingle && fa is DiveAction.OpenApp && afterPkgC != pkg)) {
             noProgressStreak = 0
             if (fa != null) {
               val settledObs = control.peekSettledOrSnapshot()
@@ -2432,6 +2445,23 @@ class AgentLoop(
       if (key.isEmpty() || isRepeatableActionKey(key)) return false
       val maxAllowed = if (Regex("\\b(?:twice|thrice|\\d+\\s*times|multiple\\s+times)\\b", RegexOption.IGNORE_CASE).containsMatchIn(instruction)) 5 else 2
       return priorCount >= maxAllowed
+    }
+
+    /** Reject parroting the currently open foreground app on `open_app` unless the instruction actually names it. */
+    fun isRedundantSameAppLaunch(
+      requestedApp: String,
+      fgPkg: String,
+      fgLabel: String,
+      instruction: String,
+      resolvedPkg: String?,
+    ): Boolean {
+      if (fgPkg.isEmpty()) return false
+      val sameApp = (resolvedPkg != null && resolvedPkg == fgPkg) ||
+        (fgLabel.isNotBlank() && requestedApp.trim().equals(fgLabel.trim(), ignoreCase = true))
+      if (!sameApp) return false
+      val normInstr = instruction.lowercase()
+      val normLabel = fgLabel.trim().lowercase()
+      return normLabel.isEmpty() || !normInstr.contains(normLabel)
     }
     const val LANE_B_DEFAULT_MAX_TOKENS = 48
 

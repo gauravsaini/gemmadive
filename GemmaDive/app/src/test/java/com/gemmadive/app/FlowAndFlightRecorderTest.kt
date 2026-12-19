@@ -376,4 +376,47 @@ class FlowAndFlightRecorderTest {
     assertFalse(AgentLoop.exceedsRepeatTapCap("tap:Plus", 3, "tap Plus 4 times"))
     assertTrue(AgentLoop.exceedsRepeatTapCap("tap:Plus", 5, "tap Plus 4 times"))
   }
+
+  @Test
+  fun v164_redundantSameAppLaunchGuardRejectsForegroundParrotButAllowsExplicitSameApp() {
+    // Multilingual command while inside Browser must NOT be allowed to parrot open_app "Browser"
+    assertTrue(
+      AgentLoop.isRedundantSameAppLaunch(
+        requestedApp = "Titanium",
+        fgPkg = "io.github.jqssun.helium",
+        fgLabel = "Titanium",
+        instruction = "abrir Ajustes",
+        resolvedPkg = "io.github.jqssun.helium",
+      ),
+    )
+    assertTrue(
+      AgentLoop.isRedundantSameAppLaunch(
+        requestedApp = "Titanium",
+        fgPkg = "io.github.jqssun.helium",
+        fgLabel = "Titanium",
+        instruction = "सेटिंग्स खोलो",
+        resolvedPkg = "io.github.jqssun.helium",
+      ),
+    )
+    // Switching to a different app (Settings) is always allowed
+    assertFalse(
+      AgentLoop.isRedundantSameAppLaunch(
+        requestedApp = "Settings",
+        fgPkg = "io.github.jqssun.helium",
+        fgLabel = "Titanium",
+        instruction = "abrir Ajustes",
+        resolvedPkg = "com.android.settings",
+      ),
+    )
+    // Explicitly naming the current app is allowed
+    assertFalse(
+      AgentLoop.isRedundantSameAppLaunch(
+        requestedApp = "Titanium",
+        fgPkg = "io.github.jqssun.helium",
+        fgLabel = "Titanium",
+        instruction = "open Titanium",
+        resolvedPkg = "io.github.jqssun.helium",
+      ),
+    )
+  }
 }
