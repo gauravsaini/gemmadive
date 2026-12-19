@@ -1,0 +1,601 @@
+<?xml version="1.0" encoding="utf-8"?>
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+  android:id="@+id/rootScroll"
+  android:layout_width="match_parent"
+  android:layout_height="match_parent"
+  android:background="@color/gd_bg"
+  android:fillViewport="true"
+  android:overScrollMode="never">
+
+  <LinearLayout
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:fitsSystemWindows="true"
+    android:orientation="vertical"
+    android:paddingStart="16dp"
+    android:paddingTop="14dp"
+    android:paddingEnd="16dp"
+    android:paddingBottom="96dp">
+
+    <!-- Header -->
+    <LinearLayout
+      android:layout_width="match_parent"
+      android:layout_height="wrap_content"
+      android:gravity="center_vertical"
+      android:orientation="horizontal"
+      android:paddingBottom="12dp">
+
+      <ImageView
+        android:id="@+id/headerLogoImage"
+        android:layout_width="42dp"
+        android:layout_height="42dp"
+        android:layout_marginEnd="11dp"
+        android:background="@drawable/bg_logo_badge"
+        android:contentDescription="@string/app_name"
+        android:scaleType="centerInside"
+        android:src="@drawable/avd_gemmadive_arrow" />
+
+      <LinearLayout
+        android:layout_width="0dp"
+        android:layout_height="wrap_content"
+        android:layout_weight="1"
+        android:orientation="vertical">
+
+        <TextView
+          android:layout_width="wrap_content"
+          android:layout_height="wrap_content"
+          android:letterSpacing="-0.02"
+          android:text="GemmaDive"
+          android:textColor="@color/gd_text_primary"
+          android:textSize="26sp"
+          android:textStyle="bold" />
+
+        <TextView
+          android:layout_width="wrap_content"
+          android:layout_height="wrap_content"
+          android:layout_marginTop="2dp"
+          android:text="On-device voice operator · UI-Engram · Joyride UX"
+          android:textColor="@color/gd_text_secondary"
+          android:textSize="12sp" />
+      </LinearLayout>
+
+      <TextView
+        android:id="@+id/versionBadge"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:background="@drawable/bg_pill_dark"
+        android:paddingStart="10dp"
+        android:paddingTop="4dp"
+        android:paddingEnd="10dp"
+        android:paddingBottom="4dp"
+        android:text="v1.6.2"
+        android:textColor="@color/gd_accent"
+        android:textSize="11sp"
+        android:textStyle="bold" />
+    </LinearLayout>
+
+    <!-- Live Status Banner -->
+    <LinearLayout
+      android:layout_width="match_parent"
+      android:layout_height="wrap_content"
+      android:layout_marginBottom="12dp"
+      android:background="@drawable/bg_card"
+      android:orientation="vertical"
+      android:padding="14dp">
+
+      <TextView
+        android:id="@+id/statusText"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:text="Starting…"
+        android:textColor="@color/gd_text_primary"
+        android:textSize="13.5sp"
+        android:textStyle="bold" />
+
+      <ProgressBar
+        android:id="@+id/downloadProgress"
+        style="?android:attr/progressBarStyleHorizontal"
+        android:layout_width="match_parent"
+        android:layout_height="6dp"
+        android:layout_marginTop="10dp"
+        android:max="100"
+        android:progressDrawable="@drawable/bg_progress"
+        android:visibility="gone" />
+
+      <TextView
+        android:id="@+id/modelInfoText"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="4dp"
+        android:text="Model: E2B"
+        android:textColor="@color/gd_text_secondary"
+        android:textSize="12sp" />
+    </LinearLayout>
+
+    <!-- Model Card -->
+    <LinearLayout
+      android:layout_width="match_parent"
+      android:layout_height="wrap_content"
+      android:layout_marginBottom="12dp"
+      android:background="@drawable/bg_card"
+      android:orientation="vertical"
+      android:padding="14dp">
+
+      <TextView
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:letterSpacing="0.06"
+        android:paddingBottom="8dp"
+        android:text="MODEL"
+        android:textColor="@color/gd_text_muted"
+        android:textSize="11sp"
+        android:textStyle="bold" />
+
+      <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="horizontal">
+
+        <Button
+          android:id="@+id/modelE2bButton"
+          android:layout_width="0dp"
+          android:layout_height="44dp"
+          android:layout_marginEnd="6dp"
+          android:layout_weight="1"
+          android:background="@drawable/bg_segment_on"
+          android:stateListAnimator="@null"
+          android:text="E2B"
+          android:textAllCaps="false"
+          android:textColor="@color/gd_text_primary"
+          android:textSize="13sp"
+          android:textStyle="bold" />
+
+        <Button
+          android:id="@+id/modelE4bButton"
+          android:layout_width="0dp"
+          android:layout_height="44dp"
+          android:layout_marginStart="6dp"
+          android:layout_weight="1"
+          android:background="@drawable/bg_segment_off"
+          android:stateListAnimator="@null"
+          android:text="E4B"
+          android:textAllCaps="false"
+          android:textColor="@color/gd_text_secondary"
+          android:textSize="13sp"
+          android:textStyle="bold" />
+      </LinearLayout>
+
+      <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="10dp"
+        android:orientation="horizontal">
+
+        <Button
+          android:id="@+id/pickModelDirButton"
+          android:layout_width="0dp"
+          android:layout_height="40dp"
+          android:layout_marginEnd="6dp"
+          android:layout_weight="1"
+          android:background="@drawable/bg_btn_secondary"
+          android:stateListAnimator="@null"
+          android:text="Load folder"
+          android:textAllCaps="false"
+          android:textColor="@color/gd_text_secondary"
+          android:textSize="12.5sp" />
+
+        <Button
+          android:id="@+id/pickModelFileButton"
+          android:layout_width="0dp"
+          android:layout_height="40dp"
+          android:layout_marginStart="6dp"
+          android:layout_weight="1"
+          android:background="@drawable/bg_btn_secondary"
+          android:stateListAnimator="@null"
+          android:text="Pick file"
+          android:textAllCaps="false"
+          android:textColor="@color/gd_text_secondary"
+          android:textSize="12.5sp" />
+      </LinearLayout>
+
+      <TextView
+        android:id="@+id/modelPathHint"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="8dp"
+        android:text="Checks Download/ and Download/GemmaDive first before any download."
+        android:textColor="@color/gd_text_muted"
+        android:textSize="11.5sp" />
+    </LinearLayout>
+
+    <!-- Voice & Companion Card -->
+    <LinearLayout
+      android:layout_width="match_parent"
+      android:layout_height="wrap_content"
+      android:layout_marginBottom="12dp"
+      android:background="@drawable/bg_card"
+      android:orientation="vertical"
+      android:padding="14dp">
+
+      <TextView
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:letterSpacing="0.06"
+        android:paddingBottom="8dp"
+        android:text="VOICE &amp; COMPANION"
+        android:textColor="@color/gd_text_muted"
+        android:textSize="11sp"
+        android:textStyle="bold" />
+
+      <Button
+        android:id="@+id/voiceToggleButton"
+        android:layout_width="match_parent"
+        android:layout_height="46dp"
+        android:background="@drawable/bg_btn_secondary"
+        android:stateListAnimator="@null"
+        android:text="Voice: off"
+        android:textAllCaps="false"
+        android:textColor="@color/gd_text_primary"
+        android:textSize="13.5sp"
+        android:textStyle="bold" />
+
+      <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="8dp"
+        android:orientation="horizontal">
+
+        <Button
+          android:id="@+id/riskSoundButton"
+          android:layout_width="0dp"
+          android:layout_height="40dp"
+          android:layout_marginEnd="6dp"
+          android:layout_weight="1"
+          android:background="@drawable/bg_btn_secondary"
+          android:stateListAnimator="@null"
+          android:text="Risk sound: on"
+          android:textAllCaps="false"
+          android:textColor="@color/gd_text_secondary"
+          android:textSize="12sp" />
+
+        <Button
+          android:id="@+id/floatingPillButton"
+          android:layout_width="0dp"
+          android:layout_height="40dp"
+          android:layout_marginStart="6dp"
+          android:layout_weight="1"
+          android:background="@drawable/bg_segment_on"
+          android:stateListAnimator="@null"
+          android:text="Status pill: on"
+          android:textAllCaps="false"
+          android:textColor="@color/gd_text_primary"
+          android:textSize="12sp" />
+      </LinearLayout>
+
+      <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="8dp"
+        android:orientation="horizontal">
+
+        <Button
+          android:id="@+id/enableAccessButton"
+          android:layout_width="0dp"
+          android:layout_height="40dp"
+          android:layout_marginEnd="6dp"
+          android:layout_weight="1.25"
+          android:background="@drawable/bg_btn_secondary"
+          android:stateListAnimator="@null"
+          android:text="Accessibility settings"
+          android:textAllCaps="false"
+          android:textColor="@color/gd_text_secondary"
+          android:textSize="12sp" />
+
+        <Button
+          android:id="@+id/appInfoButton"
+          android:layout_width="0dp"
+          android:layout_height="40dp"
+          android:layout_marginStart="6dp"
+          android:layout_weight="1"
+          android:background="@drawable/bg_btn_secondary"
+          android:stateListAnimator="@null"
+          android:text="App Info (Allow)"
+          android:textAllCaps="false"
+          android:textColor="@color/gd_text_secondary"
+          android:textSize="12sp" />
+      </LinearLayout>
+
+      <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="8dp"
+        android:orientation="horizontal">
+
+        <Button
+          android:id="@+id/addQuickTileButton"
+          android:layout_width="0dp"
+          android:layout_height="40dp"
+          android:layout_marginEnd="6dp"
+          android:layout_weight="1"
+          android:background="@drawable/bg_btn_secondary"
+          android:stateListAnimator="@null"
+          android:text="Add Quick Tile"
+          android:textAllCaps="false"
+          android:textColor="@color/gd_accent"
+          android:textSize="12sp"
+          android:textStyle="bold" />
+
+        <Button
+          android:id="@+id/pinWidgetButton"
+          android:layout_width="0dp"
+          android:layout_height="40dp"
+          android:layout_marginStart="6dp"
+          android:layout_weight="1"
+          android:background="@drawable/bg_btn_secondary"
+          android:stateListAnimator="@null"
+          android:text="Pin Home Widget"
+          android:textAllCaps="false"
+          android:textColor="@color/gd_accent"
+          android:textSize="12sp"
+          android:textStyle="bold" />
+      </LinearLayout>
+
+      <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="10dp"
+        android:gravity="center_vertical"
+        android:orientation="horizontal">
+
+        <EditText
+          android:id="@+id/wakeWordInput"
+          android:layout_width="0dp"
+          android:layout_height="44dp"
+          android:layout_marginEnd="8dp"
+          android:layout_weight="1"
+          android:background="@drawable/bg_input"
+          android:hint="Wake word (blank = GemmaDive)"
+          android:imeOptions="actionDone"
+          android:inputType="text"
+          android:maxLength="40"
+          android:paddingStart="12dp"
+          android:paddingEnd="12dp"
+          android:textColor="@color/gd_text_primary"
+          android:textColorHint="@color/gd_text_muted"
+          android:textSize="13sp" />
+
+        <Button
+          android:id="@+id/saveWakeWordButton"
+          android:layout_width="wrap_content"
+          android:layout_height="44dp"
+          android:background="@drawable/bg_btn_secondary"
+          android:minWidth="74dp"
+          android:stateListAnimator="@null"
+          android:text="Save"
+          android:textAllCaps="false"
+          android:textColor="@color/gd_accent"
+          android:textSize="13sp"
+          android:textStyle="bold" />
+      </LinearLayout>
+    </LinearLayout>
+
+    <!-- Command Deck Card -->
+    <LinearLayout
+      android:layout_width="match_parent"
+      android:layout_height="wrap_content"
+      android:layout_marginBottom="12dp"
+      android:background="@drawable/bg_card"
+      android:orientation="vertical"
+      android:padding="14dp">
+
+      <TextView
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:letterSpacing="0.06"
+        android:paddingBottom="8dp"
+        android:text="COMMAND"
+        android:textColor="@color/gd_text_muted"
+        android:textSize="11sp"
+        android:textStyle="bold" />
+
+      <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:gravity="center_vertical"
+        android:orientation="horizontal">
+
+        <EditText
+          android:id="@+id/instructionInput"
+          android:layout_width="0dp"
+          android:layout_height="48dp"
+          android:layout_marginEnd="8dp"
+          android:layout_weight="1"
+          android:background="@drawable/bg_input"
+          android:hint="Tell GemmaDive what to do…"
+          android:paddingStart="12dp"
+          android:paddingEnd="12dp"
+          android:textColor="@color/gd_text_primary"
+          android:textColorHint="@color/gd_text_muted"
+          android:textSize="13.5sp" />
+
+        <Button
+          android:id="@+id/micButton"
+          android:layout_width="48dp"
+          android:layout_height="48dp"
+          android:background="@drawable/bg_btn_secondary"
+          android:stateListAnimator="@null"
+          android:text="🎙"
+          android:textSize="18sp" />
+      </LinearLayout>
+
+      <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="10dp"
+        android:orientation="horizontal">
+
+        <Button
+          android:id="@+id/runButton"
+          android:layout_width="0dp"
+          android:layout_height="46dp"
+          android:layout_marginEnd="6dp"
+          android:layout_weight="1"
+          android:background="@drawable/bg_btn_primary"
+          android:stateListAnimator="@null"
+          android:text="Run"
+          android:textAllCaps="false"
+          android:textColor="@color/gd_text_primary"
+          android:textSize="14sp"
+          android:textStyle="bold" />
+
+        <Button
+          android:id="@+id/stopButton"
+          android:layout_width="0dp"
+          android:layout_height="46dp"
+          android:layout_marginStart="6dp"
+          android:layout_weight="1"
+          android:background="@drawable/bg_btn_danger"
+          android:stateListAnimator="@null"
+          android:text="Stop"
+          android:textAllCaps="false"
+          android:textColor="@color/gd_danger"
+          android:textSize="14sp"
+          android:textStyle="bold" />
+      </LinearLayout>
+    </LinearLayout>
+
+    <!-- Pure Debug Lifecycle Flight Recorder -->
+    <LinearLayout
+      android:layout_width="match_parent"
+      android:layout_height="wrap_content"
+      android:layout_marginBottom="12dp"
+      android:background="@drawable/bg_card"
+      android:orientation="vertical"
+      android:padding="14dp">
+
+      <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:gravity="center_vertical"
+        android:orientation="horizontal"
+        android:paddingBottom="8dp">
+
+        <LinearLayout
+          android:layout_width="0dp"
+          android:layout_height="wrap_content"
+          android:layout_weight="1"
+          android:orientation="vertical">
+
+          <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:letterSpacing="0.06"
+            android:text="DEBUG FLIGHT RECORDER"
+            android:textColor="@color/gd_accent"
+            android:textSize="11sp"
+            android:textStyle="bold" />
+
+          <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="1dp"
+            android:text="1. Heard · 2. Interpreted · 3. Actioned · 4. Outcome"
+            android:textColor="@color/gd_text_muted"
+            android:textSize="10.5sp" />
+        </LinearLayout>
+
+        <Button
+          android:id="@+id/debugToggleButton"
+          android:layout_width="wrap_content"
+          android:layout_height="32dp"
+          android:layout_marginEnd="6dp"
+          android:background="@drawable/bg_btn_secondary"
+          android:minWidth="54dp"
+          android:paddingStart="8dp"
+          android:paddingEnd="8dp"
+          android:stateListAnimator="@null"
+          android:text="Hide"
+          android:textAllCaps="false"
+          android:textColor="@color/gd_text_secondary"
+          android:textSize="11sp" />
+
+        <Button
+          android:id="@+id/debugCopyButton"
+          android:layout_width="wrap_content"
+          android:layout_height="32dp"
+          android:layout_marginEnd="6dp"
+          android:background="@drawable/bg_btn_secondary"
+          android:minWidth="64dp"
+          android:paddingStart="8dp"
+          android:paddingEnd="8dp"
+          android:stateListAnimator="@null"
+          android:text="Copy"
+          android:textAllCaps="false"
+          android:textColor="@color/gd_accent"
+          android:textSize="11sp"
+          android:textStyle="bold" />
+
+        <Button
+          android:id="@+id/debugClearButton"
+          android:layout_width="wrap_content"
+          android:layout_height="32dp"
+          android:background="@drawable/bg_btn_secondary"
+          android:minWidth="54dp"
+          android:paddingStart="8dp"
+          android:paddingEnd="8dp"
+          android:stateListAnimator="@null"
+          android:text="Clear"
+          android:textAllCaps="false"
+          android:textColor="@color/gd_text_secondary"
+          android:textSize="11sp" />
+      </LinearLayout>
+
+      <TextView
+        android:id="@+id/debugInspectorText"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:background="@drawable/bg_input"
+        android:fontFamily="monospace"
+        android:lineSpacingExtra="2dp"
+        android:minHeight="132dp"
+        android:padding="10dp"
+        android:text="No lifecycle traces recorded yet."
+        android:textColor="#E2E8F0"
+        android:textIsSelectable="true"
+        android:textSize="10.5sp" />
+    </LinearLayout>
+
+    <!-- Live Activity Console -->
+    <LinearLayout
+      android:layout_width="match_parent"
+      android:layout_height="wrap_content"
+      android:background="@drawable/bg_card"
+      android:orientation="vertical"
+      android:padding="14dp">
+
+      <TextView
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:letterSpacing="0.06"
+        android:paddingBottom="8dp"
+        android:text="LIVE LOG"
+        android:textColor="@color/gd_text_muted"
+        android:textSize="11sp"
+        android:textStyle="bold" />
+
+      <TextView
+        android:id="@+id/logText"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:background="@drawable/bg_input"
+        android:fontFamily="monospace"
+        android:lineSpacingExtra="2dp"
+        android:minHeight="120dp"
+        android:padding="10dp"
+        android:textColor="#CBD5E1"
+        android:textIsSelectable="true"
+        android:textSize="11.5sp" />
+    </LinearLayout>
+
+  </LinearLayout>
+</ScrollView>

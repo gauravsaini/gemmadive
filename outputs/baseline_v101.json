@@ -1,0 +1,27 @@
+{
+  "captured_at": "2026-12-18T16:38:56+1100",
+  "tasks": 27,
+  "success_rate_pct": 92.6,
+  "p50_total_ms": 297.0,
+  "p90_total_ms": 1664.0,
+  "p50_queue_wait_ms": 1.0,
+  "p50_observe_ms": 60.0,
+  "p50_encode_ms": 0.0,
+  "p50_model_ms": 0.0,
+  "p50_ttfa_ms": 1576.0,
+  "p50_action_ms": 1.0,
+  "p50_settle_ms": 0.0,
+  "p50_engram_route_us": 1017.0,
+  "p50_tok_per_sec": 336.5,
+  "p50_vision_image_bytes": 71346.0,
+  "som_frame_resolution": "720x1560",
+  "macro_reflex_hits": 0,
+  "speculative_obs_hits": 0,
+  "lane_share_pct": {
+    "instant_1ms": 76.9,
+    "engram_reflex": 0.0,
+    "engram_text_llm": 7.7,
+    "vision_vlm": 15.4
+  },
+  "stuck_events": 1
+}

@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 108 108">
+  <title>GemmaDive app icon</title>
+  <defs>
+    <linearGradient id="bg" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="108" y2="108">
+      <stop offset="0" stop-color="#0F172A"/>
+      <stop offset="1" stop-color="#0A0F1D"/>
+    </linearGradient>
+    <radialGradient id="glow" gradientUnits="userSpaceOnUse" cx="52" cy="52" r="42">
+      <stop offset="0" stop-color="#243558"/>
+      <stop offset="1" stop-color="#0F172A" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="arrow" gradientUnits="userSpaceOnUse" x1="35" y1="30" x2="78" y2="66">
+      <stop offset="0" stop-color="#4285F4"/>
+      <stop offset="0.36" stop-color="#34A853"/>
+      <stop offset="0.70" stop-color="#FBBC05"/>
+      <stop offset="1" stop-color="#EA4335"/>
+    </linearGradient>
+  </defs>
+  <rect width="108" height="108" fill="url(#bg)"/>
+  <circle cx="54" cy="54" r="42" fill="url(#glow)"/>
+  <path d="M36,31 L79,57 L54,60 L41,81 Z" fill="#4285F4" opacity="0.28"/>
+  <path d="M35,28 L78,55 L53,58 L40,79 Z" fill="url(#arrow)" stroke="#FFFFFF" stroke-width="3.2" stroke-linejoin="round"/>
+  <path d="M36.6,30.2 L75.2,54.4 L53,56.8 Z" fill="#FFFFFF" opacity="0.18"/>
+</svg>

@@ -1,0 +1,363 @@
+package com.gemmadive.app
+
+import java.io.File
+import java.nio.file.Files
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+
+/**
+ * End-to-end verification suite for v1.6.1 Flow-Continuity Fixes + Pure-Debug LifecycleFlightRecorder:
+ * 1. In-flight own action protection against false `keyboard takeover` / `user_takeover` while
+ *    preserving immediate physical finger-touch (`EVENT_TOUCH_START`) preemption.
+ * 2. Multi-step English (`and`, `then`) + Hinglish (`aur`, `phir`, `karke`, `uske baad`) workflow
+ *    splitting without breaking literal text payloads or `press and hold`.
+ * 3. Premature partial-speech cutoff guard (`computePartialPauseMs` stays 560ms on open-ended
+ *    multi-step, messaging, and URL phrases; 180ms only on deterministic Tier-0 / L1 Reflex).
+ * 4. Natural Home/Back variants (`"go back to home screen"`, `"return to home"`, `"press back"`),
+ *    `"open messages by <name>"`, and whole-first-word contact prefix disambiguation (`108 > 95`).
+ * 5. 4-Stage `LifecycleFlightRecorder` (`1. HEARD -> 2. INTERPRETED -> 3. ACTIONED -> 4. OUTCOME`),
+ *    takeover event diagnostics, upstream-miss queue flush attribution, and JSONL compaction.
+ */
+class FlowAndFlightRecorderTest {
+
+  private lateinit var tempDir: File
+  private var fakeNow = 25_000L
+
+  @Before
+  fun setUp() {
+    tempDir = Files.createTempDirectory("flow_flight_recorder_test").toFile()
+    fakeNow = 25_000L
+    LifecycleFlightRecorder.clockElapsedMs = { fakeNow }
+    LifecycleFlightRecorder.wallClockMs = { 1_766_100_000_000L + fakeNow }
+    LifecycleFlightRecorder.resetForTest()
+    InstantGrammar.clockMs = { fakeNow }
+    InstantGrammar.clear()
+  }
+
+  @After
+  fun tearDown() {
+    LifecycleFlightRecorder.resetForTest()
+    InstantGrammar.clockMs = { android.os.SystemClock.elapsedRealtime() }
+    InstantGrammar.clear()
+    tempDir.deleteRecursively()
+  }
+
+  @Test
+  fun fix1_inFlightOwnActionsSuppressDelayedImeTextChangedWhilePhysicalTouchStillPreempts() {
+    val now = 20_000L
+
+    // Delayed IME TYPE_VIEW_TEXT_CHANGED arriving 700ms after entry while typeText/pressEnter/clickElement(editable)
+    // is still in flight MUST NOT falsely abort the active send-message flow!
+    assertFalse(
+      UserInterventionDetector.shouldStopChainForEvent(
+        eventType = UserInterventionDetector.EVENT_VIEW_TEXT_CHANGED,
+        nowElapsed = now,
+        lastOwnGestureElapsed = 0L,
+        lastOwnActionElapsed = now - 700L,
+        lastOwnTypeElapsed = now - 700L,
+        isOwnPackage = false,
+        isChainActive = true,
+        isOwnActionInFlight = true,
+      ),
+    )
+    assertFalse(
+      UserInterventionDetector.shouldStopChainForEvent(
+        eventType = UserInterventionDetector.EVENT_VIEW_CLICKED,
+        nowElapsed = now,
+        lastOwnGestureElapsed = 0L,
+        lastOwnActionElapsed = now - 700L,
+        lastOwnTypeElapsed = 0L,
+        isOwnPackage = false,
+        isChainActive = true,
+        isOwnActionInFlight = true,
+      ),
+    )
+
+    // Real physical finger touch (EVENT_TOUCH_START) outside 260ms gesture grace MUST still stop immediately!
+    assertTrue(
+      UserInterventionDetector.shouldStopChainForEvent(
+        eventType = UserInterventionDetector.EVENT_TOUCH_START,
+        nowElapsed = now,
+        lastOwnGestureElapsed = now - 500L,
+        lastOwnActionElapsed = now - 10L,
+        lastOwnTypeElapsed = now - 10L,
+        isOwnPackage = false,
+        isChainActive = true,
+        isOwnActionInFlight = true,
+      ),
+    )
+  }
+
+  @Test
+  fun fix2And3_multiStepEnglishAndHinglishSplitCleanlyWithoutChoppingPayloadsOrUrls() {
+    // 1. Multi-step English "and" / "then" workflow splits into atomic FIFO steps
+    assertEquals(
+      listOf("open ChatApp", "select Alex", "send message good morning"),
+      CommandChainRunner.splitCrossAppWorkflow("open ChatApp and select Alex and send message good morning"),
+    )
+    assertEquals(
+      listOf("open Browser", "visit indianexpress.com"),
+      CommandChainRunner.splitCrossAppWorkflow("open Browser and visit indianexpress.com"),
+    )
+
+    // 2. Multi-step Hinglish ("aur", "phir", "uske baad") splits cleanly
+    assertEquals(
+      listOf("ChatApp kholo", "Alex select karo", "message bhejo good morning"),
+      CommandChainRunner.splitCrossAppWorkflow("ChatApp kholo aur Alex select karo uske baad message bhejo good morning"),
+    )
+
+    // 3. Literal payloads and compound idioms MUST stay intact as a single step
+    assertEquals(
+      listOf("type bread and butter"),
+      CommandChainRunner.splitCrossAppWorkflow("type bread and butter"),
+    )
+    assertEquals(
+      listOf("send message hi and take care"),
+      CommandChainRunner.splitCrossAppWorkflow("send message hi and take care"),
+    )
+    assertEquals(
+      listOf("press and hold settings icon"),
+      CommandChainRunner.splitCrossAppWorkflow("press and hold settings icon"),
+    )
+
+    // 4. Mid-breath open-ended partials stay above FAST_PARTIAL_PAUSE_MS (560ms) so earlyPauseCheck never chops them
+    assertEquals(
+      CommandChainRunner.DEFAULT_PARTIAL_PAUSE_MS,
+      CommandChainRunner.computePartialPauseMs("Browser and visit Indian", snapshot = null),
+    )
+    assertEquals(
+      CommandChainRunner.DEFAULT_PARTIAL_PAUSE_MS,
+      CommandChainRunner.computePartialPauseMs("send message good", snapshot = null),
+    )
+    // Deterministic Tier-0 Home phrase gets 180ms fast reflex
+    assertEquals(
+      CommandChainRunner.FAST_PARTIAL_PAUSE_MS,
+      CommandChainRunner.computePartialPauseMs("go back to home screen", snapshot = null),
+    )
+  }
+
+  @Test
+  fun fix5_naturalHomeBackVariantsMessagesByPrepositionAndFirstWordContactDisambiguation() {
+    // 1. "go back to home screen" and related phrases hit 1ms InstantOp.Home + LocalCmd.Home
+    val homeVariants = listOf(
+      "go back to home screen",
+      "go back to home",
+      "back to home screen",
+      "return to home screen",
+      "take me home",
+      "open home screen",
+      "home pe chalo",
+    )
+    for (phrase in homeVariants) {
+      assertEquals("InstantGrammar Home failed for '$phrase'", InstantGrammar.InstantOp.Home, InstantGrammar.match(phrase, emptyList(), null))
+      assertEquals("LocalCmd Home failed for '$phrase'", AgentLoop.Companion.LocalCmd.Home, AgentLoop.localCommand(phrase))
+    }
+
+    // 2. "press back button" / "tap back" hit 1ms InstantOp.Back + LocalCmd.Back
+    for (phrase in listOf("press back", "press back button", "tap back", "click back")) {
+      assertEquals(InstantGrammar.InstantOp.Back, InstantGrammar.match(phrase, emptyList(), null))
+      assertEquals(AgentLoop.Companion.LocalCmd.Back, AgentLoop.localCommand(phrase))
+    }
+
+    // 3. "open messages by Alex" parses "Alex" as an explicit in-app chat target and wins over non-word prefix "AlexaBot"
+    val chatRows = listOf(
+      DiveElement(index = 1, kind = "ViewGroup", label = "AlexaBot \u00B7 Daily digest", cx = 540, cy = 420, clickable = true),
+      DiveElement(index = 2, kind = "ViewGroup", label = "Alex Parker \u00B7 See you at 6", cx = 540, cy = 680, clickable = true),
+    )
+    val parsedBy = InAppTabResolver.parseInAppIntent("open messages by Alex")
+    assertNotNull(parsedBy)
+    assertTrue(parsedBy!!.isExplicitChatTarget)
+    assertEquals("Alex", parsedBy.targetQuery)
+
+    val byHit = InstantGrammar.match(
+      utterance = "open messages by Alex",
+      elements = chatRows,
+      focusedField = null,
+      isOnHomeLauncher = false,
+      foregroundAppLabel = "Messenger",
+    )
+    assertTrue("Expected TapElement on row #2 'Alex Parker', got $byHit", byHit is InstantGrammar.InstantOp.TapElement)
+    assertEquals(2, (byHit as InstantGrammar.InstantOp.TapElement).element.index)
+
+    val selectHit = InstantGrammar.match(
+      utterance = "select Alex",
+      elements = chatRows,
+      focusedField = null,
+      isOnHomeLauncher = false,
+      foregroundAppLabel = "Messenger",
+    )
+    assertTrue("Expected 'select Alex' to pick 'Alex Parker' (#2) over 'AlexaBot' (#1)", selectHit is InstantGrammar.InstantOp.TapElement)
+    assertEquals(2, (selectHit as InstantGrammar.InstantOp.TapElement).element.index)
+  }
+
+  @Test
+  fun flightRecorder_capturesFullFourStageLifecycleTakeoverDiagnosticsAndJsonlPersistence() {
+    // Utterance 1: 2-step multi-step command where step 1 succeeds via Tier-0 and step 2 runs Lane-B + Send
+    val utt1 = LifecycleFlightRecorder.recordHeard(
+      source = "VOICE_FINAL",
+      candidates = listOf("open Messenger and send message good morning", "open messenger send good morning"),
+      chosenRaw = "open Messenger and send message good morning",
+      wakeMatched = true,
+      wakeScorePct = 96,
+      chainOpen = true,
+      chainRemainingMs = 44_200L,
+      routeOutcome = "ACCEPTED",
+      routeReason = "wake word matched",
+    )
+    val steps = LifecycleFlightRecorder.recordWorkflowInterpreted(
+      utteranceId = utt1,
+      effectiveRaw = "open Messenger and send message good morning",
+      splitSteps = listOf("open Messenger", "send message good morning"),
+      enqueuedAtElapsed = fakeNow,
+    )
+    assertEquals(2, steps.size)
+
+    // Step [1/2]: Tier-0 Instant
+    fakeNow += 5L
+    LifecycleFlightRecorder.beginStepExecution(steps[0].stepUid, queueWaitMs = 5.0)
+    LifecycleFlightRecorder.recordStepContext(
+      effectiveInstruction = "open Messenger",
+      isCorrectionMerge = false,
+      goalsSummary = "general",
+      pkg = "com.android.launcher3",
+      appLabel = "Launcher",
+      onHome = true,
+      screenHash = 0xCAFEBABEL,
+      elementCount = 12,
+      actionableCount = 10,
+      labeledCount = 10,
+      focusedLabel = null,
+      focusedHasValue = false,
+      fromSpeculativeCache = true,
+    )
+    LifecycleFlightRecorder.recordDecision(0, "TIER0_INSTANT", "0-GPU deterministic match -> OpenAppDirect", "OpenAppDirect(appQuery=Messenger)")
+    LifecycleFlightRecorder.recordAction("OpenAppDirect(Messenger)", null, "OK", actionMs = 14.0, settleMs = 180.0, uiDiff = "pkg:launcher3->messenger uiChanged=true")
+    fakeNow += 195L
+    LifecycleFlightRecorder.finishStep(steps[0].stepUid, "COMPLETED", "Completed (opened Messenger)", "tot=195ms mod=0ms act=14ms set=180ms")
+
+    // Step [2/2]: Lane-B Text + Send button tap
+    LifecycleFlightRecorder.beginStepExecution(steps[1].stepUid, queueWaitMs = 200.0)
+    val sendBtn = DiveElement(index = 14, kind = "ImageButton", label = "Send", cx = 1320, cy = 2040, clickable = true, identifier = "send_btn")
+    LifecycleFlightRecorder.recordStepContext(
+      effectiveInstruction = "send message good morning",
+      isCorrectionMerge = false,
+      goalsSummary = "sendGoal=good morning",
+      pkg = "org.example.messenger",
+      appLabel = "Messenger",
+      onHome = false,
+      screenHash = 0x1234ABCDL,
+      elementCount = 18,
+      actionableCount = 9,
+      labeledCount = 9,
+      focusedLabel = "Message",
+      focusedHasValue = false,
+      fromSpeculativeCache = false,
+    )
+    LifecycleFlightRecorder.recordDecision(1, "LANE_B_TEXT", "gate=64% n=idle-prefilled maxTok=48")
+    LifecycleFlightRecorder.completeLatestModelDecision("type \"good morning\"\ntap 14", firstLineMs = 142.0, inferMs = 236.0)
+    LifecycleFlightRecorder.recordAction("type:good morning", null, "OK", actionMs = 68.0)
+    LifecycleFlightRecorder.recordAction("tap:Send", sendBtn, "OK", actionMs = 12.0)
+    LifecycleFlightRecorder.annotateLatestActionDiff("pkg:messenger->messenger uiChanged=true focus=Message", settleMs = 95.0)
+    fakeNow += 420L
+    LifecycleFlightRecorder.finishStep(steps[1].stepUid, "COMPLETED", "Completed (sent \"good morning\")", "tot=420ms mod=236ms act=80ms set=95ms")
+
+    // Utterance 2: Ignored speech because chain window expired and wake word was missing
+    fakeNow += 50_000L
+    LifecycleFlightRecorder.recordHeard(
+      source = "VOICE_FINAL",
+      candidates = listOf("scroll down"),
+      chosenRaw = "scroll down",
+      wakeMatched = false,
+      chainOpen = false,
+      chainRemainingMs = 0L,
+      routeOutcome = "IGNORED_NO_WAKE_WORD",
+      routeReason = "no wake word (chain idle)",
+    )
+
+    val report = LifecycleFlightRecorder.formatInspectorReport(maxUtterances = 8)
+    assertTrue(report.contains("1. HEARD"))
+    assertTrue(report.contains("2. INTERPRETED Split -> 2 steps: [1/2] \"open Messenger\" -> [2/2] \"send message good morning\""))
+    assertTrue(report.contains("LANE_B_TEXT#1"))
+    assertTrue(report.contains("type \"good morning\";tap 14"))
+    assertTrue(report.contains("3. ACTIONED"))
+    assertTrue(report.contains("#14 \"Send\" [ImageButton id=send_btn @1320,2040]"))
+    assertTrue(report.contains("4. OUTCOME     COMPLETED — 2/2 step(s) completed"))
+    assertTrue(report.contains("IGNORED_NO_WAKE_WORD"))
+
+    // Verify JSONL file compaction & validity
+    val jsonlFile = File(tempDir, "flight_recorder.jsonl")
+    for (i in 1..260) {
+      LifecycleFlightRecorder.persistLineToFile(
+        file = jsonlFile,
+        line = """{"utt_id":$i,"verdict":"COMPLETED"}""",
+        forceCompact = (i == 260),
+      )
+    }
+    val savedLines = jsonlFile.readLines().filter { it.isNotBlank() }
+    assertEquals(240, savedLines.size)
+    assertTrue(savedLines.first().contains("\"utt_id\":21"))
+    assertTrue(savedLines.last().contains("\"utt_id\":260"))
+  }
+
+  @Test
+  fun v162_coordinateClampCroppedPromptProjectionAndLeadingGoToSingleClause() {
+    val sw = 1440
+    val sh = 3120
+
+    // 1. Off-screen ViewPager ghost nodes & thin right-edge slivers MUST be rejected
+    org.junit.Assert.assertNull(ControlService.clampVisibleBounds(1650, 2700, 2700, 2900, sw, sh))
+    org.junit.Assert.assertNull(ControlService.clampVisibleBounds(1410, 2600, 1770, 2740, sw, sh))
+    val valid = ControlService.clampVisibleBounds(120, 2600, 480, 2740, sw, sh)
+    assertNotNull(valid)
+    assertEquals(120, valid!![0])
+    assertEquals(480, valid[2])
+
+    // 2. Horizontal crop (cropLeft > 0, cropWidth < sw) projects & unprojects symmetrically
+    val target = DiveElement(
+      index = 7,
+      kind = "Button",
+      label = "Culture",
+      cx = 920,
+      cy = 1860,
+      left = 860,
+      top = 1820,
+      right = 980,
+      bottom = 1900,
+      clickable = true,
+    )
+    val cropLeft = 600
+    val cropWidth = 640
+    val cropTop = 1500
+    val cropHeight = 720
+    val verbose = PromptTelemetry.renderLegacyVerboseListing(
+      elements = listOf(target),
+      directTargets = listOf(target),
+      w = sw,
+      h = sh,
+      cropTop = cropTop,
+      cropHeight = cropHeight,
+      cropLeft = cropLeft,
+      cropWidth = cropWidth,
+    )
+    // Expected crop-relative 0..1000 coordinates: nx = (920-600)*1000/640 = 500, ny = (1860-1500)*1000/720 = 500
+    assertTrue("Expected crop-relative 'at 500,500' in verbose listing, got: $verbose", verbose.contains("at 500,500"))
+    val (ux, uy) = ControlService.unprojectSomPoint(500.0, 500.0, sw, sh, cropTop, cropHeight, cropLeft, cropWidth)
+    assertEquals(920f, ux, 1.5f)
+    assertEquals(1860f, uy, 1.5f)
+
+    // 3. Leading "go to <App>" is single-clause (NOT a multi-step connector), while "open X go to Y" IS multi-step
+    assertFalse(AgentLoop.hasMultiStepConnector("go to whatsapp"))
+    assertFalse(AgentLoop.hasMultiStepConnector("visit bbc.com"))
+    assertTrue(AgentLoop.hasMultiStepConnector("open firefox and visit bbc.com"))
+    assertTrue(AgentLoop.hasMultiStepConnector("open whatsapp go to chats"))
+
+    // 4. "go to bottom of the page" hits 1ms Tier-0 ScrollToEdge
+    val scrollBottom = InstantGrammar.match("go to bottom of the page", emptyList(), null)
+    assertTrue(scrollBottom is InstantGrammar.InstantOp.ScrollToEdge && scrollBottom.toBottom)
+  }
+}
