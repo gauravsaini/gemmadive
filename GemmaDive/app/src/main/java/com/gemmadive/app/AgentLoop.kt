@@ -927,6 +927,8 @@ class AgentLoop(
       var somCropWidth = 0
       var pendingOpticalZoomCenter: Pair<Double, Double>? = null
       var lastOpticalZoomSig = ""
+      val actionKeyCounts = mutableMapOf<String, Int>()
+      var repeatLoopTripped = false
 
       suspend fun executeSingleAction(
         a: DiveAction,
@@ -970,6 +972,20 @@ class AgentLoop(
             note = "Note: a failed step was skipped. Try a different route: tap the numbered control badge, press enter, open \"the URL\" directly, or go back/home first."
           }
           return StepOutcome(false, false, false, currentTrust, null)
+        }
+        val priorKeyCount = actionKeyCounts[key] ?: 0
+        if (exceedsRepeatTapCap(key, priorKeyCount, effective)) {
+          perf.addSkipped()
+          perf.addStuck()
+          repeatLoopTripped = true
+          failureDiagnostic = "Repeated action loop on $key (already ran ${priorKeyCount}x)"
+          LifecycleFlightRecorder.recordAction(command = key, status = "SKIPPED_REPEAT_LOOP")
+          history.add("$key -> stopped (repeated ${priorKeyCount}x without finishing)")
+          log(history.last())
+          return StepOutcome(false, false, false, currentTrust, null)
+        }
+        if (key.isNotEmpty()) {
+          actionKeyCounts[key] = priorKeyCount + 1
         }
 
         val actionStart = SystemClock.elapsedRealtimeNanos()
@@ -1376,7 +1392,7 @@ class AgentLoop(
         }
       }
 
-      while (!stopped && actions < 22 && calls < 10) {
+      while (!stopped && !repeatLoopTripped && actions < 22 && calls < 10) {
         if (control.didUserInterveneSince(taskStartElapsed)) {
           userIntervened = true
           dismissed = true
@@ -1814,7 +1830,7 @@ class AgentLoop(
                 isTerminalSingleClauseAction(act, hasConnector, taskUrl) ||
                   matchesTapGoal(tapGoalTarget, out.resolvedElement)
               )
-              !immediateTerminalDone && !out.finishedTask && !stopped && actions < 25
+              !immediateTerminalDone && !out.finishedTask && !stopped && !repeatLoopTripped && actions < 25
             }
             true
           } catch (e: Exception) {
@@ -1838,6 +1854,7 @@ class AgentLoop(
             return 3
           }
 
+          if (repeatLoopTripped) return 2
           if (completed) {
             val fa = firstAction
             if (fa != null) {
@@ -2136,7 +2153,7 @@ class AgentLoop(
               isTerminalSingleClauseAction(a, hasConnector, taskUrl) ||
                 matchesTapGoal(tapGoalTarget, out.resolvedElement)
             )
-            !immediateTerminalDone && !out.finishedTask && !stopped && actions < 25
+            !immediateTerminalDone && !out.finishedTask && !stopped && !repeatLoopTripped && actions < 25
           }
         } catch (e: Exception) {
           perf.addModelError()
@@ -2162,6 +2179,7 @@ class AgentLoop(
         // Principle 5 (Visual Permanence): remember this screen's visual context for 12s across transient overlays.
         val permSummary = "$where (${els.size} controls); last vision reply: ${reply.replace('\n', ' ').take(90)}"
         VisualPermanenceCache.remember(pkg, decision.context.screenHash, permSummary, els.size)
+        if (repeatLoopTripped) break
         if (completed) {
           val fa = firstAction
           if (fa != null) {
@@ -2303,7 +2321,7 @@ class AgentLoop(
         stopped -> "STOPPED"
         dismissed -> "DISMISSED"
         failureDiagnostic.startsWith("No valid action") -> "INCOMPLETE_NO_ACTIONS"
-        failureDiagnostic.startsWith("No UI progress") -> "INCOMPLETE_STUCK"
+        failureDiagnostic.startsWith("No UI progress") || failureDiagnostic.startsWith("Repeated action loop") -> "INCOMPLETE_STUCK"
         failureDiagnostic.contains("error", ignoreCase = true) -> "INCOMPLETE_MODEL_ERROR"
         else -> "INCOMPLETE_LOOP_CAP"
       }
@@ -2403,6 +2421,17 @@ class AgentLoop(
         return true
       }
       return Regex("^.+\\s+(?:visit|go\\s+to)\\s+.+$", RegexOption.IGNORE_CASE).matches(lowerTrimmed)
+    }
+
+    /** Scroll and back navigation may legitimately repeat; tapping the exact same button 3+ times is a loop. */
+    fun isRepeatableActionKey(key: String): Boolean =
+      key.startsWith("swipe:") || key == "back" || key == "scroll_bottom" || key == "scroll_top"
+
+    /** Universal task-wide oscillation guard: stops repeated taps on the same target even if a popup toggles uiSignature. */
+    fun exceedsRepeatTapCap(key: String, priorCount: Int, instruction: String): Boolean {
+      if (key.isEmpty() || isRepeatableActionKey(key)) return false
+      val maxAllowed = if (Regex("\\b(?:twice|thrice|\\d+\\s*times|multiple\\s+times)\\b", RegexOption.IGNORE_CASE).containsMatchIn(instruction)) 5 else 2
+      return priorCount >= maxAllowed
     }
     const val LANE_B_DEFAULT_MAX_TOKENS = 48
 

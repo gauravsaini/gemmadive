@@ -193,8 +193,8 @@ def main() -> int:
 
     ensure_accessibility_enabled(args.serial)
     run_adb(args.serial, "shell", "input keyevent KEYCODE_WAKEUP; wm dismiss-keyguard")
-    win_state = run_adb(args.serial, "shell", "dumpsys window | grep -E 'isKeyguardShowing=true|u0 Bouncer'")
-    if "isKeyguardShowing=true" in win_state or "Bouncer" in win_state:
+    win_state = run_adb(args.serial, "shell", "dumpsys window | grep -E 'isKeyguardShowing=true|mCurrentFocus=.*Bouncer'")
+    if "isKeyguardShowing=true" in win_state or "mCurrentFocus=" in win_state:
         print(
             "ERROR: Device screen is locked (secure Keyguard/Bouncer active). "
             "Unlock the phone screen and re-run long_horizon_bench.py.",

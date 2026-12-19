@@ -360,4 +360,20 @@ class FlowAndFlightRecorderTest {
     val scrollBottom = InstantGrammar.match("go to bottom of the page", emptyList(), null)
     assertTrue(scrollBottom is InstantGrammar.InstantOp.ScrollToEdge && scrollBottom.toBottom)
   }
+
+  @Test
+  fun v163_repeatedTapOscillationGuardBlocksLoopsButAllowsScrollsAndExplicitRepeats() {
+    // Same non-scroll button tapped twice is allowed; 3rd attempt trips oscillation guard
+    assertFalse(AgentLoop.exceedsRepeatTapCap("tap:More options", 0, "tap Learn more"))
+    assertFalse(AgentLoop.exceedsRepeatTapCap("tap:More options", 1, "tap Learn more"))
+    assertTrue(AgentLoop.exceedsRepeatTapCap("tap:More options", 2, "tap Learn more"))
+
+    // Scroll / swipe / back may repeat freely
+    assertFalse(AgentLoop.exceedsRepeatTapCap("swipe:up", 5, "scroll down"))
+    assertFalse(AgentLoop.exceedsRepeatTapCap("back", 4, "go back"))
+
+    // Explicit repeat quantifier raises cap to 5
+    assertFalse(AgentLoop.exceedsRepeatTapCap("tap:Plus", 3, "tap Plus 4 times"))
+    assertTrue(AgentLoop.exceedsRepeatTapCap("tap:Plus", 5, "tap Plus 4 times"))
+  }
 }
