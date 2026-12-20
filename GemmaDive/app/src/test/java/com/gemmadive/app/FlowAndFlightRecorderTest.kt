@@ -419,4 +419,51 @@ class FlowAndFlightRecorderTest {
       ),
     )
   }
+
+  @Test
+  fun v171_earlyVoiceFinalConfirmMergesWithoutOrphanCardAndTargetDetailPopulatesActioned() {
+    // 1. VOICE_EARLY executes action -> VOICE_FINAL with same transcript merges into VOICE_EARLY+FINAL
+    val earlyUtt = LifecycleFlightRecorder.recordHeard(
+      source = "VOICE_EARLY",
+      candidates = listOf("visit example.com"),
+      chosenRaw = "visit example.com",
+      wakeMatched = true,
+      wakeScorePct = 95,
+      chainOpen = true,
+      chainRemainingMs = 44_800L,
+      pauseMs = 180L,
+      routeOutcome = "ACCEPTED",
+      routeReason = "fast reflex early dispatch",
+    )
+    val steps = LifecycleFlightRecorder.recordWorkflowInterpreted(
+      utteranceId = earlyUtt,
+      effectiveRaw = "visit example.com",
+      splitSteps = listOf("visit example.com"),
+      enqueuedAtElapsed = fakeNow,
+    )
+    LifecycleFlightRecorder.beginStepExecution(steps[0].stepUid, queueWaitMs = 2.0)
+    LifecycleFlightRecorder.recordDecision(0, "PRE_LOOP_URL", "direct URL launch \"example.com\"")
+    LifecycleFlightRecorder.recordAction(
+      command = "open_url \"example.com\"",
+      status = "OK",
+      actionMs = 18.0,
+      settleMs = 420.0,
+      uiDiff = "pkg:settings->browser",
+      targetDetail = "url=example.com",
+    )
+    fakeNow += 440L
+    LifecycleFlightRecorder.finishStep(steps[0].stepUid, "COMPLETED", "Completed (opened example.com)", "tot=440ms")
+
+    // Final ASR arrives 700ms later: MUST merge into existing UTT instead of creating an orphan "(none)" card!
+    assertTrue(
+      LifecycleFlightRecorder.confirmEarlyUtterance(
+        earlyNorm = CommandChainRunner.normalizePhrase("visit example.com"),
+        finalCandidates = listOf("visit example.com"),
+      ),
+    )
+    val report = LifecycleFlightRecorder.formatInspectorReport(maxUtterances = 8)
+    assertTrue("Expected merged VOICE_EARLY+FINAL badge, got:\n$report", report.contains("[VOICE_EARLY+FINAL]"))
+    assertTrue("Expected targetDetail 'on url=example.com' in 3. ACTIONED, got:\n$report", report.contains("on url=example.com"))
+    assertFalse("Must never show '(zero OS/UI actions executed)' when URL action ran", report.contains("(zero OS/UI actions executed)"))
+  }
 }

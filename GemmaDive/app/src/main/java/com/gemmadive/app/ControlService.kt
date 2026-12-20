@@ -393,7 +393,9 @@ class ControlService : AccessibilityService() {
     val chainActive = VoiceBus.busy || CommandChainRunner.queuedCount() > 0
 
     val inFlightDepth = ownActionDepth.get()
-    if (UserInterventionDetector.shouldStopChainForEvent(
+    val isSyntheticSysUiClick = eventPkg == "com.android.systemui" &&
+      eventType == AccessibilityEvent.TYPE_VIEW_CLICKED
+    if (!isSyntheticSysUiClick && UserInterventionDetector.shouldStopChainForEvent(
         eventType = eventType,
         nowElapsed = now,
         lastOwnGestureElapsed = lastGestureDispatchElapsed,

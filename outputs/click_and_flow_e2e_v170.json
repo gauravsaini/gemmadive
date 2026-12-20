@@ -1,0 +1,100 @@
+{
+  "captured_at": "2026-12-20T09:18:45.602480+00:00",
+  "version": "versionName=1.7.0",
+  "screen_size": "1440x3120",
+  "passed": 4,
+  "total": 5,
+  "all_passed": false,
+  "p90_command_dur_ms": 3001.0,
+  "p50_command_dur_ms": 1334.0,
+  "tests": [
+    {
+      "test": "T1_leading_go_to_single_clause",
+      "passed": true,
+      "verdict": "COMPLETED",
+      "dur_ms": 641,
+      "focus_pkg": "com.android.settings",
+      "split_steps": [
+        "go to Settings"
+      ]
+    },
+    {
+      "test": "T2_native_click_accuracy_about_phone",
+      "passed": true,
+      "scroll_verdict": "COMPLETED",
+      "tap_verdict": "COMPLETED",
+      "tap_dur_ms": 295,
+      "target_bounds": [
+        37,
+        2242,
+        1403,
+        2437
+      ],
+      "tapped_coords": [
+        [
+          "TapElement(element=DiveElement(index=11, kind=LinearLayout, label=About phone, cx=720, cy=2339, edi…",
+          720,
+          2339
+        ]
+      ],
+      "coord_inside_target": true,
+      "screen_transition_verified": true
+    },
+    {
+      "test": "T3_browser_link_click_accuracy",
+      "passed": false,
+      "tap_command": "tap Learn more",
+      "tap_verdict": "INCOMPLETE_STUCK",
+      "tap_dur_ms": 4030,
+      "browser_pkg": "io.github.jqssun.helium",
+      "link_bounds": null,
+      "tapped_coords": [
+        [
+          "tap:Customize and control Titanium",
+          1350,
+          2835
+        ],
+        [
+          "tap:Customize and control Titanium",
+          1350,
+          2835
+        ],
+        [
+          "tap:More options in the Translating page",
+          971,
+          319
+        ],
+        [
+          "tap:More options in the Translating page",
+          971,
+          319
+        ]
+      ],
+      "coord_inside_link": false,
+      "navigated_to_iana": false
+    },
+    {
+      "test": "T4_multistep_chain_continuity",
+      "passed": true,
+      "verdict": "COMPLETED",
+      "dur_ms": 1972,
+      "split_steps": [
+        "open Settings",
+        "go to bottom of the page"
+      ],
+      "step_statuses": [
+        "COMPLETED",
+        "COMPLETED"
+      ],
+      "focus_pkg": "com.android.settings",
+      "about_phone_visible": true
+    },
+    {
+      "test": "T5_zero_oob_and_zero_repeat_tap_loops",
+      "passed": true,
+      "total_recorded_taps": 5,
+      "out_of_bounds_taps": [],
+      "repeat_tap_violations": []
+    }
+  ]
+}

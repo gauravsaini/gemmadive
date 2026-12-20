@@ -222,7 +222,7 @@ object InAppTabResolver {
     RegexOption.IGNORE_CASE,
   )
   private val openChatWithRegex = Regex(
-    "^(?:open|show|go\\s+to|tap|click|kholo|khol|dikhao)\\s+(?:(?:a|the)\\s+)?(?:chat|conversation|thread|dm|messages?)\\s+(?:with|from|of|for|by)\\s+(.+)$",
+    "^(?:open|show|go\\s+to|tap|click|send|write|compose|kholo|khol|dikhao|bhejo)\\s+(?:(?:a|the)\\s+)?(?:chat|conversation|thread|dm|messages?|texts?)\\s+(?:with|from|of|for|by|to)\\s+(.+)$",
     RegexOption.IGNORE_CASE,
   )
   private val openNamedChatSuffixRegex = Regex(
@@ -291,15 +291,17 @@ object InAppTabResolver {
     if (clean.isEmpty()) return null
     val mentionsApp = hasExplicitAppWord(clean)
 
-    openChatWithRegex.matchEntire(clean)?.let { m ->
-      val target = stripUiFiller(m.groupValues[1])
-      if (target.isNotEmpty()) {
-        return ParsedIntent(
-          targetQuery = target,
-          isViewHereVerb = true,
-          isExplicitChatTarget = true,
-          explicitlyMentionsApp = false,
-        )
+    if (!Regex("\\bsaying\\b", RegexOption.IGNORE_CASE).containsMatchIn(clean)) {
+      openChatWithRegex.matchEntire(clean)?.let { m ->
+        val target = stripUiFiller(m.groupValues[1])
+        if (target.isNotEmpty() && target.split(Regex("\\s+")).size <= 4) {
+          return ParsedIntent(
+            targetQuery = target,
+            isViewHereVerb = true,
+            isExplicitChatTarget = true,
+            explicitlyMentionsApp = false,
+          )
+        }
       }
     }
 

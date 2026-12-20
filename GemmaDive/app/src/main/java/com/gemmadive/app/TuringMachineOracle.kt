@@ -575,6 +575,12 @@ object TuringMachineOracle {
     instruction: String,
     resolutions: List<Int> = listOf(720, 576, 432, 360, 288, 240, 192, 0),
   ): File {
+    var waitIdle = 0
+    while ((VoiceBus.busy || CommandChainRunner.queuedCount() > 0) && waitIdle < 40) {
+      kotlinx.coroutines.delay(250)
+      waitIdle++
+    }
+    val sweepStartMs = SystemClock.elapsedRealtime()
     val obs = control.observeTreeFast()
     val els = obs.elements
     val focused = obs.focused
@@ -585,6 +591,38 @@ object TuringMachineOracle {
     val rawMaster = control.captureRawFrame()
     val baseVp = ControlService.computeSomViewport(rawMaster?.width ?: w, rawMaster?.height ?: h, els)
     val uiLang = java.util.Locale.getDefault().displayLanguage.ifBlank { "English" }
+
+    val uttId = LifecycleFlightRecorder.recordHeard(
+      source = "TURING_SWEEP",
+      candidates = listOf(instruction),
+      chosenRaw = "Turing Sweep: $instruction",
+      chainOpen = true,
+      routeOutcome = "ACCEPTED",
+      routeReason = "8-point frozen-frame resolution cliff sweep",
+    )
+    val stepRec = LifecycleFlightRecorder.recordWorkflowInterpreted(
+      utteranceId = uttId,
+      effectiveRaw = "Turing Sweep: $instruction",
+      splitSteps = listOf("sweep ${resolutions.joinToString("/")}p on $where"),
+    ).firstOrNull()
+    if (stepRec != null) {
+      LifecycleFlightRecorder.beginStepExecution(stepRec.stepUid, 0.0)
+      LifecycleFlightRecorder.recordStepContext(
+        effectiveInstruction = instruction,
+        isCorrectionMerge = false,
+        goalsSummary = "resolutionCliffSweep(${resolutions.size} pts)",
+        pkg = pkg,
+        appLabel = where,
+        onHome = control.isForegroundHomeLauncher(),
+        screenHash = obs.precomputedScreenHash ?: 0L,
+        elementCount = els.size,
+        actionableCount = els.count { it.actionable },
+        labeledCount = obs.labeledClickableCount,
+        focusedLabel = focused?.label,
+        focusedHasValue = !focused?.value.isNullOrEmpty(),
+        fromSpeculativeCache = obs.fromSpeculativeCache,
+      )
+    }
 
     val verboseListing = PromptTelemetry.renderLegacyVerboseListing(
       elements = els,
@@ -628,9 +666,7 @@ object TuringMachineOracle {
       val taskId = engine.beginTask()
       try {
         val probe = PerfAnalytics.begin("turing_text_probe")
-        engine.streamTurn(SYSTEM, visionUserPrompt, image = null, maxTokens = 24) { false }
-        val json = probe.toJson()
-        // Extract context delta via direct TaskTrace accessor
+        engine.streamTurn(SYSTEM, visionUserPrompt, image = null, maxTokens = 12) { true }
         measuredTextVisionSysTokens = probe.recordedContextDeltaTokens()
         PerfAnalytics.finish(probe, true, "turing_probe")
       } catch (_: Exception) {
@@ -639,16 +675,18 @@ object TuringMachineOracle {
       }
     }
 
+    var callIdx = 0
     for (shortEdge in resolutions) {
+      callIdx++
       val taskId = engine.beginTask()
       try {
         if (shortEdge <= 0) {
           val trace = PerfAnalytics.begin("sweep_text_only")
           val startNs = SystemClock.elapsedRealtimeNanos()
           var ttft = 0.0
-          val reply = engine.streamTurn(SYSTEM_TEXT_LANE, textOnlyPrompt, image = null, maxTokens = 24) { _ ->
+          val reply = engine.streamTurn(SYSTEM_TEXT_LANE, textOnlyPrompt, image = null, maxTokens = 14) { _ ->
             if (ttft == 0.0) ttft = (SystemClock.elapsedRealtimeNanos() - startNs) / 1_000_000.0
-            false
+            true
           }
           val totMs = (SystemClock.elapsedRealtimeNanos() - startNs) / 1_000_000.0
           val firstLine = reply.lineSequence().firstOrNull { it.isNotBlank() }.orEmpty().trim()
@@ -688,9 +726,9 @@ object TuringMachineOracle {
           val trace = PerfAnalytics.begin("sweep_${shortEdge}p")
           val startNs = SystemClock.elapsedRealtimeNanos()
           var ttft = 0.0
-          val reply = engine.streamTurn(SYSTEM, visionUserPrompt, image = shot, maxTokens = 24) { _ ->
+          val reply = engine.streamTurn(SYSTEM, visionUserPrompt, image = shot, maxTokens = 14) { _ ->
             if (ttft == 0.0) ttft = (SystemClock.elapsedRealtimeNanos() - startNs) / 1_000_000.0
-            false
+            true
           }
           val totMs = (SystemClock.elapsedRealtimeNanos() - startNs) / 1_000_000.0
           val firstLine = reply.lineSequence().firstOrNull { it.isNotBlank() }.orEmpty().trim()
@@ -732,6 +770,31 @@ object TuringMachineOracle {
     val safeFloorPx = rawPoints
       .filter { it.shortEdgePx > 0 && it.matchesOracle720p }
       .minOfOrNull { it.shortEdgePx } ?: 720
+
+    if (stepRec != null) {
+      LifecycleFlightRecorder.recordDecision(
+        callIndex = 1,
+        tier = "TURING_ORACLE",
+        detail = "controls=$actionableN (${decisionBits} bits) · 720p=$oracleAction720 · safeFloor=${safeFloorPx}p",
+      )
+      for (pt in rawPoints) {
+        LifecycleFlightRecorder.recordAction(
+          command = pt.mode,
+          status = if (pt.matchesOracle720p) "MATCH_720P" else "CLIFF_DIFF",
+          actionMs = pt.ttftMs,
+          settleMs = (pt.totalInferMs - pt.ttftMs).coerceAtLeast(0.0),
+          uiDiff = "action=${pt.parsedAction} jpeg=${pt.jpegBytes}B",
+          targetDetail = "${pt.dstW}x${pt.dstH} imgTok=${pt.estImageTokens} txtTok=${pt.estTextTokens}",
+        )
+      }
+      val sweepDurMs = (SystemClock.elapsedRealtime() - sweepStartMs).coerceAtLeast(1L)
+      LifecycleFlightRecorder.finishStep(
+        stepUid = stepRec.stepUid,
+        outcomeStatus = "COMPLETED",
+        why = "Safe floor=${safeFloorPx}p · 720p oracle=$oracleAction720 (${rawPoints.size} pts in ${sweepDurMs}ms)",
+        clocksSummary = "tot=${sweepDurMs}ms pts=${rawPoints.size}",
+      )
+    }
 
     val outJson = buildString(2048) {
       append("{\n")

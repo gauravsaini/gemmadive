@@ -165,6 +165,11 @@ class AgentLoop(
 
   private fun terminalSendGoal(instruction: String): SendGoal? {
     val last = finalClause(instruction) ?: return null
+    if (!Regex("\\bsaying\\b", RegexOption.IGNORE_CASE).containsMatchIn(last) &&
+      Regex("^(?:send|write|compose)\\s+(?:(?:a|the)\\s+)?(?:messages?|texts?|chats?|dm)\\s+(?:to|with|for)\\s+[\\p{L}\\p{N}_ .'-]{2,36}$", RegexOption.IGNORE_CASE).matches(last)
+    ) {
+      return null
+    }
     val m = Regex(
       "^(?:send|message|text|reply|post|tweet|publish|submit)\\b(?:\\s+(.*))?$",
       RegexOption.IGNORE_CASE
@@ -174,6 +179,7 @@ class AgentLoop(
       Regex("^(?:him|her|them|me|us|a\\s+message|an?\\s+email)\\s+", RegexOption.IGNORE_CASE), ""
     )
     payload = payload.replace(Regex("^.*\\bsaying\\s+", RegexOption.IGNORE_CASE), "")
+    payload = payload.replace(Regex("^(?:it|that|this|the\\s+message|message|now)$", RegexOption.IGNORE_CASE), "")
     return SendGoal(payload.trim().ifEmpty { null })
   }
 
@@ -680,6 +686,19 @@ class AgentLoop(
             is InstantGrammar.InstantOp.LongPressElement -> instantOp.element
             else -> null
           }
+          val t0Detail = when (instantOp) {
+            is InstantGrammar.InstantOp.OpenAppDirect -> "app=\"${instantOp.appQuery}\""
+            is InstantGrammar.InstantOp.TypeDirect -> "text=\"${instantOp.text.take(28)}\""
+            is InstantGrammar.InstantOp.CompoundSearch -> "query=\"${instantOp.query.take(28)}\""
+            is InstantGrammar.InstantOp.Scroll -> "swipe=${instantOp.swipeDir} (${(instantOp.fraction * 100).toInt()}%)"
+            is InstantGrammar.InstantOp.ScrollToEdge -> if (instantOp.toBottom) "edge=bottom" else "edge=top"
+            is InstantGrammar.InstantOp.CopyScreen -> "copy=${instantOp.pattern.name.lowercase()}"
+            is InstantGrammar.InstantOp.ReplaceField -> "replace=\"${instantOp.text.take(24)}\""
+            InstantGrammar.InstantOp.Home -> "global=HOME"
+            InstantGrammar.InstantOp.Back -> "global=BACK"
+            InstantGrammar.InstantOp.Recents -> "global=RECENTS"
+            else -> ""
+          }
           val afterPkgT0 = control.foregroundPackage().orEmpty()
           val sigChangedT0 = control.uiSignature() != beforeSigT0
           LifecycleFlightRecorder.recordDecision(
@@ -691,9 +710,10 @@ class AgentLoop(
           LifecycleFlightRecorder.recordAction(
             command = opDesc,
             resolvedElement = t0El,
-            status = if (tier0Out.completed) "OK" else "FAILED",
+            status = if (tier0Out.completed) "OK" else if (tier0Out.dismissed) "DISMISSED" else "FAILED",
             actionMs = t0Ms,
             uiDiff = "pkg:${beforePkgT0.substringAfterLast('.')}->${afterPkgT0.substringAfterLast('.')} uiChanged=$sigChangedT0",
+            targetDetail = t0Detail,
           )
           completed = tier0Out.completed
           dismissed = tier0Out.dismissed
@@ -772,16 +792,28 @@ class AgentLoop(
         val hasSearchUi = ControlService.findBestSearchControl(initialEls) != null
         if (searchTarget != null && hasSearchUi) {
           val beforeSearchSig = control.uiSignature()
+          val settleBeforeSearch = perf.recordedSettleMs()
           val actStart = SystemClock.elapsedRealtimeNanos()
           val searched = control.executeCompoundSearch(searchTarget, initialEls, initialFocused)
-          perf.addAction(elapsedMs(actStart))
+          val searchMs = elapsedMs(actStart)
+          val nestedSearchSettle = (perf.recordedSettleMs() - settleBeforeSearch).coerceAtLeast(0.0)
+          perf.addAction(searchMs, nestedSearchSettle)
           if (searched) {
             history.add("search \"$searchTarget\" -> ok (in-app auto-search)")
             log("\u26A1 instant auto-search: \"$searchTarget\" -> ok")
-            LifecycleFlightRecorder.recordDecision(0, "PRE_LOOP_FAST", "0-GPU in-app auto-search \"$searchTarget\"")
-            LifecycleFlightRecorder.recordAction(command = "search \"$searchTarget\"", status = "OK")
+            val settleStartS = SystemClock.elapsedRealtimeNanos()
             control.awaitSettled(beforeSearchSig, minWaitMs = 90, maxWaitMs = 420)
+            val searchSettleMs = elapsedMs(settleStartS)
             var afterSearchObs = control.observeTreeFast()
+            LifecycleFlightRecorder.recordDecision(0, "PRE_LOOP_FAST", "0-GPU in-app auto-search \"$searchTarget\"")
+            LifecycleFlightRecorder.recordAction(
+              command = "search \"$searchTarget\"",
+              status = "OK",
+              actionMs = (searchMs - nestedSearchSettle).coerceAtLeast(0.0),
+              settleMs = nestedSearchSettle + searchSettleMs,
+              uiDiff = "uiChanged=${control.uiSignature() != beforeSearchSig} els=${afterSearchObs.elements.size}",
+              targetDetail = "query=\"$searchTarget\"",
+            )
             var hit = InAppTabResolver.findBestInAppControl(
               targetQuery = searchTarget,
               elements = afterSearchObs.elements.filter { !it.editable },
@@ -832,7 +864,21 @@ class AgentLoop(
           val pkg = control.foregroundPackage()
           if (pkg != null && control.handlesWebLinks(pkg)) {
             urlDirectTried = true
+            val settleBeforeUrl = perf.recordedSettleMs()
+            val urlStart = SystemClock.elapsedRealtimeNanos()
             val ok = control.openUrl(taskUrl, pkg)
+            val urlMs = elapsedMs(urlStart)
+            val nestedSettle = (perf.recordedSettleMs() - settleBeforeUrl).coerceAtLeast(0.0)
+            perf.addAction(urlMs, nestedSettle)
+            LifecycleFlightRecorder.recordDecision(0, "PRE_LOOP_URL", "open URL \"$taskUrl\" in ${pkg.substringAfterLast('.')}")
+            LifecycleFlightRecorder.recordAction(
+              command = "open_url \"$taskUrl\"",
+              status = if (ok) "OK" else "FAILED",
+              actionMs = (urlMs - nestedSettle).coerceAtLeast(0.0),
+              settleMs = nestedSettle,
+              uiDiff = "pkg=${pkg.substringAfterLast('.')}",
+              targetDetail = "url=$taskUrl",
+            )
             log("open URL \"$taskUrl\" in $pkg -> ${if (ok) "ok" else "failed"}")
             if (ok) {
               urlSubmitted = true
@@ -853,7 +899,23 @@ class AgentLoop(
         log("requesting open: $taskUrl")
         if (confirmOpen(taskUrl)) {
           urlDirectTried = true
+          val beforeUrlPkg = control.foregroundPackage().orEmpty()
+          val settleBeforeUrl = perf.recordedSettleMs()
+          val urlStart = SystemClock.elapsedRealtimeNanos()
           val ok = control.openApp(taskUrl)
+          val urlMs = elapsedMs(urlStart)
+          val nestedSettle = (perf.recordedSettleMs() - settleBeforeUrl).coerceAtLeast(0.0)
+          perf.addAction(urlMs, nestedSettle)
+          val afterUrlPkg = control.foregroundPackage().orEmpty()
+          LifecycleFlightRecorder.recordDecision(0, "PRE_LOOP_URL", "direct URL launch \"$taskUrl\"")
+          LifecycleFlightRecorder.recordAction(
+            command = "open_url \"$taskUrl\"",
+            status = if (ok) "OK" else "FAILED",
+            actionMs = (urlMs - nestedSettle).coerceAtLeast(0.0),
+            settleMs = nestedSettle,
+            uiDiff = "pkg:${beforeUrlPkg.substringAfterLast('.')}->${afterUrlPkg.substringAfterLast('.')}",
+            targetDetail = "url=$taskUrl",
+          )
           log("open \"$taskUrl\" -> ${if (ok) "ok" else "failed"}")
           if (ok) {
             urlSubmitted = true
@@ -863,6 +925,9 @@ class AgentLoop(
             history.add("open \"$taskUrl\" -> failed")
           }
         } else {
+          dismissed = true
+          LifecycleFlightRecorder.recordDecision(0, "PRE_LOOP_URL", "URL launch cancelled by user")
+          LifecycleFlightRecorder.recordAction(command = "open_url \"$taskUrl\"", status = "CANCELLED", targetDetail = "url=$taskUrl")
           log("open cancelled")
           return true
         }
@@ -882,10 +947,23 @@ class AgentLoop(
           val beforeSig = control.uiSignature()
           val actStart = SystemClock.elapsedRealtimeNanos()
           val ok = control.clickElement(el)
-          perf.addAction(elapsedMs(actStart))
+          val tapMs = elapsedMs(actStart)
+          perf.addAction(tapMs)
           if (ok) {
+            val settleStartT = SystemClock.elapsedRealtimeNanos()
             control.awaitSettled(beforeSig, minWaitMs = 45, maxWaitMs = 260)
-            if (control.uiSignature() != beforeSig || el.editable) {
+            val settleMsT = elapsedMs(settleStartT)
+            val sigChanged = control.uiSignature() != beforeSig
+            LifecycleFlightRecorder.recordDecision(0, "PRE_LOOP_CHAIN_TAP", "instant post-open tap \"$tapGoalTarget\"")
+            LifecycleFlightRecorder.recordAction(
+              command = "tap ${el.index}",
+              resolvedElement = el,
+              status = "OK",
+              actionMs = tapMs,
+              settleMs = settleMsT,
+              uiDiff = "uiChanged=$sigChanged",
+            )
+            if (sigChanged || el.editable) {
               perf.mode = "instant"
               perf.addInstantHit()
               InstantGrammar.recordExecuted(quickTap)
@@ -993,8 +1071,10 @@ class AgentLoop(
 
         val settleBeforeAct = perf.recordedSettleMs()
         val actionStart = SystemClock.elapsedRealtimeNanos()
+        var capturedOutcome: StepOutcome? = null
+        var actionTargetDetail = ""
         try {
-          return when (a) {
+          val builtOutcome = when (a) {
             is DiveAction.Done -> {
               completed = true
               log("done: ${a.summary}")
@@ -1093,6 +1173,7 @@ class AgentLoop(
                 cropLeft = somCropLeft,
                 cropWidth = effCropW,
               )
+              actionTargetDetail = "px@${tapX.toInt()},${tapY.toInt()} (norm=${a.x.toInt()},${a.y.toInt()})"
               val ok = control.tap(tapX, tapY)
               actions++
               history.add("tap_xy ${a.x.toInt()},${a.y.toInt()} -> ${if (ok) "ok" else "failed"}")
@@ -1358,16 +1439,34 @@ class AgentLoop(
               StepOutcome(true, false, false, currentTrust, null)
             }
           }
+          capturedOutcome = builtOutcome
+          return builtOutcome
         } finally {
           val actElapsed = elapsedMs(actionStart)
           val nestedSettle = (perf.recordedSettleMs() - settleBeforeAct).coerceAtLeast(0.0)
+          val pureActMs = (actElapsed - nestedSettle).coerceAtLeast(0.0)
           perf.addAction(actElapsed, nestedSettle)
           if (a !is DiveAction.Confirm && a !is DiveAction.Wait) {
-            val resolvedForTrace = when (a) {
+            val resolvedForTrace = capturedOutcome?.resolvedElement ?: when (a) {
               is DiveAction.Tap -> els.firstOrNull { it.index == a.index }
               is DiveAction.LongPress -> els.firstOrNull { it.index == a.index }
               is DiveAction.Type, is DiveAction.Paste, is DiveAction.Clear, is DiveAction.ReplaceText, DiveAction.Enter -> focusedField
               else -> null
+            }
+            val detail = actionTargetDetail.ifBlank {
+              when (a) {
+                is DiveAction.TapText -> "label=\"${a.label}\""
+                is DiveAction.OpenApp -> "app=\"${a.app}\""
+                is DiveAction.Open -> "target=\"${a.app}\""
+                is DiveAction.SearchQuery -> "query=\"${a.query.take(32)}\""
+                is DiveAction.Swipe -> "swipe=${a.dir}"
+                is DiveAction.ScrollToEdge -> if (a.toBottom) "edge=bottom" else "edge=top"
+                is DiveAction.Copy -> "copy=${a.index ?: a.pattern.name.lowercase()}"
+                DiveAction.Home -> "global=HOME"
+                DiveAction.Back -> "global=BACK"
+                DiveAction.Recents -> "global=RECENTS"
+                else -> ""
+              }
             }
             val lastHist = history.lastOrNull().orEmpty()
             val actOk = !lastHist.endsWith("-> failed") && !lastHist.contains("cancelled") && !lastHist.contains("blocked")
@@ -1375,7 +1474,9 @@ class AgentLoop(
               command = key.ifEmpty { a::class.simpleName ?: "action" },
               resolvedElement = resolvedForTrace,
               status = if (actOk) "OK" else "FAILED",
-              actionMs = actElapsed,
+              actionMs = pureActMs,
+              settleMs = nestedSettle,
+              targetDetail = detail,
             )
           }
         }
@@ -1441,8 +1542,22 @@ class AgentLoop(
           val pkg = control.foregroundPackage()
           if (pkg != null && control.handlesWebLinks(pkg)) {
             urlDirectTried = true
+            val settleBeforeUrl = perf.recordedSettleMs()
+            val urlStart = SystemClock.elapsedRealtimeNanos()
             val ok = control.openUrl(taskUrl, pkg)
+            val urlMs = elapsedMs(urlStart)
+            val nestedSettle = (perf.recordedSettleMs() - settleBeforeUrl).coerceAtLeast(0.0)
+            perf.addAction(urlMs, nestedSettle)
             actions++
+            LifecycleFlightRecorder.recordDecision(calls, "LOOP_FAST_URL", "openUrl \"$taskUrl\" in ${pkg.substringAfterLast('.')}")
+            LifecycleFlightRecorder.recordAction(
+              command = "open_url \"$taskUrl\"",
+              status = if (ok) "OK" else "FAILED",
+              actionMs = (urlMs - nestedSettle).coerceAtLeast(0.0),
+              settleMs = nestedSettle,
+              uiDiff = "pkg=${pkg.substringAfterLast('.')}",
+              targetDetail = "url=$taskUrl",
+            )
             history.add("open URL \"$taskUrl\" in $pkg -> ${if (ok) "ok" else "failed"} (fast path)")
             log(history.last())
             if (ok) {
@@ -1859,12 +1974,20 @@ class AgentLoop(
               trust = out.nextTrust
               // Immediate action execution: stop GPU decode at 0ms once a terminal single-clause action succeeds!
               val immediateTerminalDone = out.ok && (
-                isTerminalSingleClauseAction(act, hasConnector, taskUrl) ||
+                isTerminalSingleClauseAction(act, hasConnector, taskUrl, sendGoal != null) ||
                   matchesTapGoal(tapGoalTarget, out.resolvedElement)
               )
               !immediateTerminalDone && !out.finishedTask && !stopped && !repeatLoopTripped && actions < 25
             }
             true
+          } catch (ce: kotlinx.coroutines.CancellationException) {
+            val inferTot = elapsedMs(laneBStartNs)
+            LifecycleFlightRecorder.completeLatestModelDecision(
+              rawOutput = laneBRawReply.ifBlank { "(preempted/cancelled after ${inferTot.toInt()}ms)" },
+              firstLineMs = if (laneBFirstLineMs > 0.0) laneBFirstLineMs else inferTot,
+              inferMs = inferTot,
+            )
+            throw ce
           } catch (e: Exception) {
             perf.addModelError()
             LifecycleFlightRecorder.completeLatestModelDecision("ERROR: ${e.message}", laneBFirstLineMs, elapsedMs(laneBStartNs))
@@ -1873,8 +1996,9 @@ class AgentLoop(
           }
           if (textReplyOk) {
             val inferTot = elapsedMs(laneBStartNs)
+            val fallbackRaw = if (stopped) "(preempted/stopped after ${inferTot.toInt()}ms)" else "(empty)"
             LifecycleFlightRecorder.completeLatestModelDecision(
-              rawOutput = laneBRawReply.ifBlank { "(empty)" },
+              rawOutput = laneBRawReply.ifBlank { fallbackRaw },
               firstLineMs = if (laneBFirstLineMs > 0.0) laneBFirstLineMs else inferTot,
               inferMs = inferTot,
             )
@@ -1919,7 +2043,7 @@ class AgentLoop(
             control.awaitSettled(batchBeforeSig)
             val settleElapsed = elapsedMs(settleStartNs)
             val fa = firstAction
-            val terminalSingle = isTerminalSingleClauseAction(fa, hasConnector, taskUrl)
+            val terminalSingle = isTerminalSingleClauseAction(fa, hasConnector, taskUrl, sendGoal != null)
             val homeAlreadyHere = fa === DiveAction.Home && control.isForegroundHomeLauncher()
             val afterSigB = control.uiSignature()
             val afterPkgB = control.foregroundPackage().orEmpty()
@@ -2237,11 +2361,19 @@ class AgentLoop(
             mutatedUi = mutatedUi || out.mutatedUi
             trust = out.nextTrust
             val immediateTerminalDone = out.ok && (
-              isTerminalSingleClauseAction(a, hasConnector, taskUrl) ||
+              isTerminalSingleClauseAction(a, hasConnector, taskUrl, sendGoal != null) ||
                 matchesTapGoal(tapGoalTarget, out.resolvedElement)
             )
             !immediateTerminalDone && !out.finishedTask && !stopped && !repeatLoopTripped && actions < 25
           }
+        } catch (ce: kotlinx.coroutines.CancellationException) {
+          val inferTot = elapsedMs(laneCStartNs)
+          LifecycleFlightRecorder.completeLatestModelDecision(
+            rawOutput = "(preempted/cancelled after ${inferTot.toInt()}ms)",
+            firstLineMs = if (laneCFirstLineMs > 0.0) laneCFirstLineMs else inferTot,
+            inferMs = inferTot,
+          )
+          throw ce
         } catch (e: Exception) {
           perf.addModelError()
           failureDiagnostic = "Lane-C model error: ${e.message}"
@@ -2250,8 +2382,9 @@ class AgentLoop(
           return
         }
         val laneCTotMs = elapsedMs(laneCStartNs)
+        val fallbackVisionRaw = if (stopped) "(preempted/stopped after ${laneCTotMs.toInt()}ms)" else "(empty)"
         LifecycleFlightRecorder.completeLatestModelDecision(
-          rawOutput = reply.ifBlank { "(empty)" },
+          rawOutput = reply.ifBlank { fallbackVisionRaw },
           firstLineMs = if (laneCFirstLineMs > 0.0) laneCFirstLineMs else laneCTotMs,
           inferMs = laneCTotMs,
         )
@@ -2287,7 +2420,7 @@ class AgentLoop(
           continue
         }
 
-        val sig = parsed.joinToString("|") { it.toString() }
+        val sig = "$batchBeforeSig::" + parsed.joinToString("|") { it.toString() }
         repeats = if (sig == lastSig) repeats + 1 else 0
         lastSig = sig
         if (parsed.isEmpty()) {
@@ -2324,7 +2457,7 @@ class AgentLoop(
           control.awaitSettled(batchBeforeSig)
           val settleElapsed = elapsedMs(settleStartNs)
           val fa = firstAction
-          val terminalSingle = isTerminalSingleClauseAction(fa, hasConnector, taskUrl)
+          val terminalSingle = isTerminalSingleClauseAction(fa, hasConnector, taskUrl, sendGoal != null)
           val homeAlreadyHere = fa === DiveAction.Home && control.isForegroundHomeLauncher()
           val afterSigC = control.uiSignature()
           val afterPkgC = control.foregroundPackage().orEmpty()
@@ -2531,6 +2664,7 @@ class AgentLoop(
     action: DiveAction?,
     hasConnector: Boolean,
     taskUrl: String?,
+    hasSendGoal: Boolean = false,
   ): Boolean {
     if (action == null || hasConnector || taskUrl != null) return false
     return when (action) {
@@ -2539,6 +2673,7 @@ class AgentLoop(
       DiveAction.Back,
       DiveAction.Recents -> true
       is DiveAction.Open -> extractUrl(action.app) == null
+      is DiveAction.Type, is DiveAction.ReplaceText, is DiveAction.Paste -> !hasSendGoal
       else -> false
     }
   }
@@ -2553,8 +2688,10 @@ class AgentLoop(
   ): List<DiveElement> {
     val hay = " " + instruction.lowercase().replace(Regex("\\s+"), " ").trim() + " "
     val appLabel = try { control.foregroundLabel().lowercase().trim() } catch (_: Exception) { "" }
+    val explicitChatTarget = InAppTabResolver.parseInAppIntent(instruction)?.takeIf { it.isExplicitChatTarget }?.targetQuery?.lowercase()
+    val genericChromeWords = setOf("chat", "chats", "message", "messages", "inbox", "dm", "dms")
     return els.filter { el ->
-      if (el.editable) return@filter false
+      if (el.editable || !el.actionable) return@filter false
       val candidates = listOf(
         el.label,
         el.label.substringBefore(" \u00B7 "),
@@ -2565,6 +2702,7 @@ class AgentLoop(
       candidates.any { base ->
         base.length >= 2 && base != appLabel && base.split(" ").size <= 6 &&
           base !in alreadyTapped &&
+          (explicitChatTarget == null || base !in genericChromeWords) &&
           Regex("(?<![a-z0-9])" + Regex.escape(base) + "(?![a-z0-9])").containsMatchIn(hay)
       }
     }

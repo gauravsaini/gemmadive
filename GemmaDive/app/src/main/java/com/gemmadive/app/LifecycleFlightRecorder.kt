@@ -208,6 +208,35 @@ object LifecycleFlightRecorder {
     return id
   }
 
+  /**
+   * Merge final SpeechRecognizer confirmation into an already-dispatched `VOICE_EARLY` utterance
+   * so we NEVER create a duplicate orphan card at the top with `3. ACTIONED (none)`.
+   */
+  fun confirmEarlyUtterance(earlyNorm: String, finalCandidates: List<String>): Boolean {
+    if (earlyNorm.isBlank()) return false
+    var matched: UtteranceRecord? = null
+    synchronized(lock) {
+      for (i in utterances.size - 1 downTo 0) {
+        val u = utterances[i]
+        if (u.source.startsWith("VOICE_EARLY") && CommandChainRunner.normalizePhrase(u.chosenRaw) == earlyNorm) {
+          u.source = "VOICE_EARLY+FINAL"
+          if (u.routeReason.isNotEmpty() && !u.routeReason.contains("confirmed")) {
+            u.routeReason = sanitize("${u.routeReason} · final ASR confirmed", 160)
+          }
+          matched = u
+          break
+        }
+      }
+    }
+    val hit = matched ?: return false
+    safeLogInfo("UTT#${hit.id} EARLY_CONFIRMED raw=\"${hit.chosenRaw}\" alts=${finalCandidates.take(2)}")
+    if (hit.steps.isNotEmpty() && hit.steps.all { it.status != "QUEUED" && it.status != "RUNNING" }) {
+      persistUtteranceAsync(hit)
+    }
+    notifyChanged()
+    return true
+  }
+
   /** Stage 2a (INTERPRETED - WORKFLOW): Record step splitting, early-pass continuation, dedup, or preemption. */
   fun recordWorkflowInterpreted(
     utteranceId: Long,
@@ -387,7 +416,7 @@ object LifecycleFlightRecorder {
     notifyChanged()
   }
 
-  /** Stage 3 (ACTIONED): Record every concrete action attempted or skipped, plus resolved element & UI diff. */
+  /** Stage 3 (ACTIONED): Record every concrete action attempted or skipped, plus resolved element/target & UI diff. */
   fun recordAction(
     command: String,
     resolvedElement: DiveElement? = null,
@@ -395,13 +424,16 @@ object LifecycleFlightRecorder {
     actionMs: Double = 0.0,
     settleMs: Double = 0.0,
     uiDiff: String = "",
+    targetDetail: String = "",
   ) {
-    val targetSummary = if (resolvedElement != null) {
-      val lbl = sanitize(resolvedElement.label.ifBlank { resolvedElement.kind }, 34)
-      val idPart = if (resolvedElement.identifier.isNotBlank()) " id=${sanitize(resolvedElement.identifier, 24)}" else ""
-      "#${resolvedElement.index} \"$lbl\" [${resolvedElement.kind}$idPart @${resolvedElement.cx},${resolvedElement.cy}]"
-    } else {
-      "-"
+    val targetSummary = when {
+      resolvedElement != null -> {
+        val lbl = sanitize(resolvedElement.label.ifBlank { resolvedElement.kind }, 34)
+        val idPart = if (resolvedElement.identifier.isNotBlank()) " id=${sanitize(resolvedElement.identifier, 24)}" else ""
+        "#${resolvedElement.index} \"$lbl\" [${resolvedElement.kind}$idPart @${resolvedElement.cx},${resolvedElement.cy}]"
+      }
+      targetDetail.isNotBlank() -> sanitize(targetDetail, 72)
+      else -> "-"
     }
     var logPrefix = ""
     var seqNum = 0

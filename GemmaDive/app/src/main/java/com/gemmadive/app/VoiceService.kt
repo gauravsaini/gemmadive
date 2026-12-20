@@ -797,6 +797,20 @@ class VoiceService : Service() {
         notifyLine("chain paused \u2014 say \"${WakeWord.phrase(this)}\" next time")
       }
       is SpokenRoute.Accepted -> {
+        val normCmd = CommandChainRunner.normalizePhrase(routed.command)
+        if (supersedeEarlyNorm.isNotEmpty()) {
+          val tailAfterEarly = if (normCmd == supersedeEarlyNorm) {
+            ""
+          } else if (normCmd.startsWith("$supersedeEarlyNorm ")) {
+            normCmd.removePrefix(supersedeEarlyNorm).trim()
+              .replace(Regex("^(?:and|then|aur|phir|karke)\\s+"), "").trim()
+          } else null
+          if (tailAfterEarly != null && tailAfterEarly.isEmpty() &&
+            LifecycleFlightRecorder.confirmEarlyUtterance(supersedeEarlyNorm, candidates)
+          ) {
+            return
+          }
+        }
         val uttId = LifecycleFlightRecorder.recordHeard(
           source = sourceTag,
           candidates = candidates,
