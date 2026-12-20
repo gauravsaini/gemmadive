@@ -18,6 +18,10 @@ import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.util.Log
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 private const val TAG = "VoiceService"
 private const val WATCH_MS = 5_000L
@@ -169,6 +173,36 @@ class VoiceService : Service() {
             routeReason = "external voice intent",
           )
           CommandChainRunner.submit(this, cmd, fromVoice = true, utteranceId = uttId)
+        }
+        return START_STICKY
+      }
+      ACTION_TURING_SWEEP -> {
+        if (!modelReady() && !ModelStore.loading && !ModelStore.switching) {
+          ModelStore.ensure(this)
+        }
+        val sweepPrompt = intent.getStringExtra(EXTRA_TEXT)?.takeIf { it.isNotBlank() } ?: "tap the primary link or option"
+        CoroutineScope(Dispatchers.IO).launch {
+          try {
+            var waited = 0
+            while (ModelStore.engine == null && waited < 40) {
+              delay(500)
+              waited++
+            }
+            val eng = ModelStore.engine
+            val ctrl = ControlService.instance
+            if (eng != null && ctrl != null) {
+              TuringMachineOracle.runLiveResolutionCliffSweep(
+                context = applicationContext,
+                control = ctrl,
+                engine = eng,
+                instruction = sweepPrompt,
+              )
+            } else {
+              Log.w(TAG, "TURING_SWEEP skipped: engine=${eng != null} control=${ctrl != null}")
+            }
+          } catch (e: Throwable) {
+            Log.w(TAG, "TURING_SWEEP failed: ${e.message}")
+          }
         }
         return START_STICKY
       }
@@ -796,6 +830,7 @@ class VoiceService : Service() {
 
   companion object {
     const val ACTION_VOICE_COMMAND = "com.gemmadive.app.VOICE_COMMAND"
+    const val ACTION_TURING_SWEEP = "com.gemmadive.app.TURING_SWEEP"
     const val ACTION_TOGGLE = "com.gemmadive.app.TOGGLE_LISTENING"
     const val ACTION_QUICK_WAKE = "com.gemmadive.app.QUICK_WAKE"
     const val ACTION_REFRESH = "com.gemmadive.app.REFRESH"

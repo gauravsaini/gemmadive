@@ -395,6 +395,7 @@ class AgentLoop(
   ): TaskRunResult? {
     perf.addObserve(initialObserveMs)
     perf.mode = "instant"
+    val settleBeforeT0 = perf.recordedSettleMs()
     val actStart = SystemClock.elapsedRealtimeNanos()
     return when (instantOp) {
       InstantGrammar.InstantOp.Stop -> {
@@ -545,7 +546,7 @@ class AgentLoop(
       is InstantGrammar.InstantOp.CompoundSearch -> {
         val beforeSig = control.uiSignature()
         val ok = control.executeCompoundSearch(instantOp.query, initialEls, initialFocused)
-        perf.addAction(elapsedMs(actStart))
+        perf.addAction(elapsedMs(actStart), (perf.recordedSettleMs() - settleBeforeT0).coerceAtLeast(0.0))
         if (ok) {
           perf.addInstantHit()
           control.awaitSettled(beforeSig, minWaitMs = 45, maxWaitMs = 280)
@@ -560,7 +561,7 @@ class AgentLoop(
           TaskRunResult(completed = false, dismissed = true, userIntervened = false)
         } else {
           val ok = control.openApp(instantOp.appQuery)
-          perf.addAction(elapsedMs(actStart))
+          perf.addAction(elapsedMs(actStart), (perf.recordedSettleMs() - settleBeforeT0).coerceAtLeast(0.0))
           if (ok) {
             perf.addInstantHit()
             log("done: opened ${instantOp.appQuery}")
@@ -929,6 +930,8 @@ class AgentLoop(
       var lastOpticalZoomSig = ""
       val actionKeyCounts = mutableMapOf<String, Int>()
       var repeatLoopTripped = false
+      val cycleGraph = TuringMachineOracle.StateSpaceCycleGraph()
+      var activeStateNodeId = 0L
 
       suspend fun executeSingleAction(
         a: DiveAction,
@@ -963,13 +966,13 @@ class AgentLoop(
           is DiveAction.Swipe -> "swipe:" + a.dir
           else -> ""
         }
-        if (key.isNotEmpty() && failedHere.contains(key)) {
+        if (key.isNotEmpty() && (failedHere.contains(key) || (activeStateNodeId != 0L && cycleGraph.isDeadEdge(activeStateNodeId, key)))) {
           perf.addSkipped()
           LifecycleFlightRecorder.recordAction(command = key, status = "SKIPPED_ALREADY_FAILED")
-          history.add("$key -> skipped (already failed on this screen)")
+          history.add("$key -> skipped (already failed or closed a state cycle)")
           log(history.last())
           if (note.isEmpty()) {
-            note = "Note: a failed step was skipped. Try a different route: tap the numbered control badge, press enter, open \"the URL\" directly, or go back/home first."
+            note = "Note: a failed or cycling step ($key) was pruned. Pick a DIFFERENT control or route."
           }
           return StepOutcome(false, false, false, currentTrust, null)
         }
@@ -988,6 +991,7 @@ class AgentLoop(
           actionKeyCounts[key] = priorKeyCount + 1
         }
 
+        val settleBeforeAct = perf.recordedSettleMs()
         val actionStart = SystemClock.elapsedRealtimeNanos()
         try {
           return when (a) {
@@ -1356,7 +1360,8 @@ class AgentLoop(
           }
         } finally {
           val actElapsed = elapsedMs(actionStart)
-          perf.addAction(actElapsed)
+          val nestedSettle = (perf.recordedSettleMs() - settleBeforeAct).coerceAtLeast(0.0)
+          perf.addAction(actElapsed, nestedSettle)
           if (a !is DiveAction.Confirm && a !is DiveAction.Wait) {
             val resolvedForTrace = when (a) {
               is DiveAction.Tap -> els.firstOrNull { it.index == a.index }
@@ -1491,12 +1496,20 @@ class AgentLoop(
         if (!hasL1Candidate && !shortMultilingualTextCandidate && pendingOpticalZoomCenter == null) {
           val shotOverlapStart = SystemClock.elapsedRealtimeNanos()
           val scoutStage1 = calls == 0 && repeats == 0
+          var shotBranchMs = 0.0
+          var kvBranchMs = 0.0
+          var routeBranchMs = 0.0
           overlappedShotFrame = coroutineScope {
             val rawShotJob: Deferred<Bitmap?> = async(Dispatchers.IO) {
-              control.captureRawFrame(batchBeforeSig)
+              val t0 = SystemClock.elapsedRealtimeNanos()
+              val f = control.captureRawFrame(batchBeforeSig)
+              shotBranchMs = elapsedMs(t0)
+              f
             }
             val kvPrepJob = async(Dispatchers.IO) {
+              val t0 = SystemClock.elapsedRealtimeNanos()
               try { activeEngine.prepareWorkSlot(SYSTEM) } catch (_: Exception) {}
+              kvBranchMs = elapsedMs(t0)
             }
             where = try { control.foregroundLabel() } catch (_: Exception) { "unknown" }
             isBrowser = pkg.isNotEmpty() && control.handlesWebLinks(pkg)
@@ -1515,15 +1528,21 @@ class AgentLoop(
               precomputedScreenHash = obs.precomputedScreenHash ?: 0L,
               labeledClickableCount = obs.labeledClickableCount,
             )
+            val routeNs = SystemClock.elapsedRealtimeNanos() - routeStartNs
+            routeBranchMs = (l1CheckElapsedNs + routeNs) / 1_000_000.0
             perf.addEngramRouteUs(
-              (l1CheckElapsedNs + (SystemClock.elapsedRealtimeNanos() - routeStartNs)) / 1_000.0
+              (l1CheckElapsedNs + routeNs) / 1_000.0
             )
             val raw = rawShotJob.await()
             kvPrepJob.await()
             if (raw != null) control.annotateWithViewport(raw, els, targetCandidates = directTargets, preferScout = scoutStage1)
             else ControlService.CapturedSomFrame(null, ControlService.computeSomViewport(baseW, baseH, els))
           }
-          perf.addObserve(elapsedMs(shotOverlapStart))
+          val overlapWallMs = elapsedMs(shotOverlapStart)
+          perf.addObserve(overlapWallMs)
+          perf.recordParallelOverlap(
+            TuringMachineOracle.ParallelOverlapSample(overlapWallMs, shotBranchMs, kvBranchMs, routeBranchMs),
+          )
         } else {
           where = try { control.foregroundLabel() } catch (_: Exception) { "unknown" }
           isBrowser = pkg.isNotEmpty() && control.handlesWebLinks(pkg)
@@ -1883,6 +1902,18 @@ class AgentLoop(
             return 3
           }
 
+          val beforeStateB = TuringMachineOracle.buildStatePoint(
+            pkg = pkg,
+            onHome = onHomeLauncherNow,
+            elements = els,
+            focused = focusedField,
+            uiSig = batchBeforeSig,
+            isModal = control.activeModalBoundsPx() != null,
+            screenW = baseW,
+            screenH = baseH,
+            precomputedHash = decision.context.screenHash,
+          )
+          activeStateNodeId = beforeStateB.compositeNodeId
           if (textReplyOk && mutatedUi) {
             val settleStartNs = SystemClock.elapsedRealtimeNanos()
             control.awaitSettled(batchBeforeSig)
@@ -1893,24 +1924,67 @@ class AgentLoop(
             val afterSigB = control.uiSignature()
             val afterPkgB = control.foregroundPackage().orEmpty()
             val nowFocusB = control.focusedEditable()
+            val settledObsB = control.peekSettledOrSnapshot()
+            val afterStateB = TuringMachineOracle.buildStatePoint(
+              pkg = afterPkgB,
+              onHome = control.isForegroundHomeLauncher(),
+              elements = settledObsB.elements,
+              focused = nowFocusB,
+              uiSig = afterSigB,
+              isModal = control.activeModalBoundsPx() != null,
+              screenW = baseW,
+              screenH = baseH,
+              precomputedHash = settledObsB.precomputedScreenHash,
+            )
+            val contractB = if (fa != null) {
+              val expPkg = when (fa) {
+                is DiveAction.OpenApp -> control.findLauncherAppPackage(fa.app)
+                is DiveAction.Open -> if (extractUrl(fa.app) == null) control.findLauncherAppPackage(fa.app) else null
+                else -> null
+              }
+              TuringMachineOracle.predictPostCondition(fa, firstTarget, expPkg, isUrlOpen = fa is DiveAction.Open && extractUrl(fa.app) != null)
+            } else null
+            val verdictB = if (contractB != null) TuringMachineOracle.verifyPostCondition(contractB, true, beforeStateB, afterStateB) else null
+            if (verdictB?.contradiction == true) {
+              perf.addContradiction()
+              TuringMachineOracle.saveFailureOrAnomalyTape(
+                context = control,
+                reasonTag = "contradiction_${verdictB.kind.name}",
+                instruction = effective,
+                pkg = pkg,
+                promptText = textUser,
+                rawReply = laneBRawReply,
+                elements = els,
+                somBitmap = null,
+                evidence = verdictB.evidence,
+              )
+            }
+            val faKeyB = fa?.toString().orEmpty()
+            val cycleB = cycleGraph.recordTransition(
+              beforeNodeId = beforeStateB.compositeNodeId,
+              actionKey = faKeyB,
+              afterNodeId = afterStateB.compositeNodeId,
+              isRepeatableNavigation = fa is DiveAction.Swipe || fa === DiveAction.Back || fa is DiveAction.ScrollToEdge,
+            )
             val acquiredEditableFocusB = (fa != null && firstTarget?.editable == true && nowFocusB != null) ||
               (focusedField == null && nowFocusB != null)
-            val uiAdvancedB = afterSigB != batchBeforeSig || acquiredEditableFocusB || homeAlreadyHere || (terminalSingle && fa is DiveAction.OpenApp && afterPkgB != pkg)
+            val uiAdvancedB = verdictB?.contradiction != true && (afterSigB != batchBeforeSig || acquiredEditableFocusB || homeAlreadyHere || (terminalSingle && fa is DiveAction.OpenApp && afterPkgB != pkg))
+            val contraSuffixB = if (verdictB?.contradiction == true) " CONTRADICTION:${verdictB.kind}(${verdictB.evidence})" else ""
             LifecycleFlightRecorder.annotateLatestActionDiff(
-              uiDiff = "pkg:${pkg.substringAfterLast('.')}->${afterPkgB.substringAfterLast('.')} uiChanged=${afterSigB != batchBeforeSig} focus=${nowFocusB?.label ?: "none"}",
+              uiDiff = "pkg:${pkg.substringAfterLast('.')}->${afterPkgB.substringAfterLast('.')} uiChanged=${afterSigB != batchBeforeSig} focus=${nowFocusB?.label ?: "none"}$contraSuffixB",
               settleMs = settleElapsed,
             )
+            if (cycleB.isCycle) {
+              perf.addCycleBreak()
+              repeatLoopTripped = true
+              failureDiagnostic = "State-space cycle broken: ${cycleB.diagnostic}"
+              return 2
+            }
             if (uiAdvancedB) {
               noProgressStreak = 0
+              if (fa is DiveAction.Type || fa is DiveAction.ReplaceText || fa is DiveAction.Paste) cycleGraph.markGoalProgress()
               if (fa != null) {
-                val settledObs = control.peekSettledOrSnapshot()
-                val postHash = settledObs.precomputedScreenHash ?: UiEngram.canonicalScreenHash(
-                  afterPkgB,
-                  settledObs.elements,
-                  baseW,
-                  baseH,
-                )
-                recordAndLinkStep(decision.context, fa, firstTarget, directTargets, baseW, baseH, postHash)
+                recordAndLinkStep(decision.context, fa, firstTarget, directTargets, baseW, baseH, afterStateB.screenHash)
               }
               if (isBareCompose || matchesTapGoal(tapGoalTarget, firstTarget) || terminalSingle) {
                 completed = true
@@ -2233,6 +2307,18 @@ class AgentLoop(
           return
         }
 
+        val beforeStateC = TuringMachineOracle.buildStatePoint(
+          pkg = pkg,
+          onHome = onHomeLauncherNow,
+          elements = els,
+          focused = focusedField,
+          uiSig = batchBeforeSig,
+          isModal = control.activeModalBoundsPx() != null,
+          screenW = w,
+          screenH = h,
+          precomputedHash = decision.context.screenHash,
+        )
+        activeStateNodeId = beforeStateC.compositeNodeId
         if (mutatedUi) {
           val settleStartNs = SystemClock.elapsedRealtimeNanos()
           control.awaitSettled(batchBeforeSig)
@@ -2243,23 +2329,82 @@ class AgentLoop(
           val afterSigC = control.uiSignature()
           val afterPkgC = control.foregroundPackage().orEmpty()
           val nowFocusC = control.focusedEditable()
+          val settledObsC = control.peekSettledOrSnapshot()
+          val afterStateC = TuringMachineOracle.buildStatePoint(
+            pkg = afterPkgC,
+            onHome = control.isForegroundHomeLauncher(),
+            elements = settledObsC.elements,
+            focused = nowFocusC,
+            uiSig = afterSigC,
+            isModal = control.activeModalBoundsPx() != null,
+            screenW = w,
+            screenH = h,
+            precomputedHash = settledObsC.precomputedScreenHash,
+          )
+          val contractC = if (fa != null) {
+            val expPkg = when (fa) {
+              is DiveAction.OpenApp -> control.findLauncherAppPackage(fa.app)
+              is DiveAction.Open -> if (extractUrl(fa.app) == null) control.findLauncherAppPackage(fa.app) else null
+              else -> null
+            }
+            TuringMachineOracle.predictPostCondition(fa, firstTarget, expPkg, isUrlOpen = fa is DiveAction.Open && extractUrl(fa.app) != null)
+          } else null
+          val verdictC = if (contractC != null) TuringMachineOracle.verifyPostCondition(contractC, true, beforeStateC, afterStateC) else null
+          if (verdictC?.contradiction == true) {
+            perf.addContradiction()
+            TuringMachineOracle.saveFailureOrAnomalyTape(
+              context = control,
+              reasonTag = "contradiction_${verdictC.kind.name}",
+              instruction = effective,
+              pkg = pkg,
+              promptText = user,
+              rawReply = reply,
+              elements = els,
+              somBitmap = shot,
+              evidence = verdictC.evidence,
+            )
+          }
+          val faKeyC = when (fa) {
+            is DiveAction.Tap -> "tap:" + (firstTarget?.label?.ifBlank { "#${fa.index}" } ?: "#${fa.index}")
+            is DiveAction.TapText -> "tap_text:" + fa.label.lowercase()
+            is DiveAction.TapPoint -> "tap_xy:" + (fa.x.toInt() / 50) + "," + (fa.y.toInt() / 50)
+            else -> fa?.toString().orEmpty()
+          }
+          val cycleC = cycleGraph.recordTransition(
+            beforeNodeId = beforeStateC.compositeNodeId,
+            actionKey = faKeyC,
+            afterNodeId = afterStateC.compositeNodeId,
+            isRepeatableNavigation = fa is DiveAction.Swipe || fa === DiveAction.Back || fa is DiveAction.ScrollToEdge,
+          )
           val acquiredEditableFocusC = (fa != null && firstTarget?.editable == true && nowFocusC != null) ||
             (focusedField == null && nowFocusC != null)
+          val contraSuffixC = if (verdictC?.contradiction == true) " CONTRADICTION:${verdictC.kind}(${verdictC.evidence})" else ""
           LifecycleFlightRecorder.annotateLatestActionDiff(
-            uiDiff = "pkg:${pkg.substringAfterLast('.')}->${afterPkgC.substringAfterLast('.')} uiChanged=${afterSigC != batchBeforeSig} focus=${nowFocusC?.label ?: "none"}",
+            uiDiff = "pkg:${pkg.substringAfterLast('.')}->${afterPkgC.substringAfterLast('.')} uiChanged=${afterSigC != batchBeforeSig} focus=${nowFocusC?.label ?: "none"}$contraSuffixC",
             settleMs = settleElapsed,
           )
-          if (afterSigC != batchBeforeSig || acquiredEditableFocusC || homeAlreadyHere || (terminalSingle && fa is DiveAction.OpenApp && afterPkgC != pkg)) {
+          if (cycleC.isCycle) {
+            perf.addCycleBreak()
+            repeatLoopTripped = true
+            failureDiagnostic = "State-space cycle broken: ${cycleC.diagnostic}"
+            TuringMachineOracle.saveFailureOrAnomalyTape(
+              context = control,
+              reasonTag = "cycle_${cycleC.cycleLength}",
+              instruction = effective,
+              pkg = pkg,
+              promptText = user,
+              rawReply = reply,
+              elements = els,
+              somBitmap = shot,
+              evidence = cycleC.diagnostic,
+            )
+            break
+          }
+          if (verdictC?.contradiction != true && (afterSigC != batchBeforeSig || acquiredEditableFocusC || homeAlreadyHere || (terminalSingle && fa is DiveAction.OpenApp && afterPkgC != pkg))) {
             noProgressStreak = 0
+            if (fa is DiveAction.Type || fa is DiveAction.ReplaceText || fa is DiveAction.Paste) cycleGraph.markGoalProgress()
             if (fa != null) {
-              val settledObs = control.peekSettledOrSnapshot()
-              val postHash = settledObs.precomputedScreenHash ?: UiEngram.canonicalScreenHash(
-                control.foregroundPackage().orEmpty(),
-                settledObs.elements,
-                w,
-                h,
-              )
-              recordAndLinkStep(decision.context, fa, firstTarget, directTargets, w, h, postHash)
+              recordAndLinkStep(decision.context, fa, firstTarget, directTargets, w, h, afterStateC.screenHash)
             }
             if (isBareCompose || matchesTapGoal(tapGoalTarget, firstTarget) || terminalSingle) {
               completed = true
@@ -2334,6 +2479,7 @@ class AgentLoop(
         stopped -> "STOPPED"
         dismissed -> "DISMISSED"
         failureDiagnostic.startsWith("No valid action") -> "INCOMPLETE_NO_ACTIONS"
+        failureDiagnostic.startsWith("State-space cycle") -> "INCOMPLETE_CYCLE"
         failureDiagnostic.startsWith("No UI progress") || failureDiagnostic.startsWith("Repeated action loop") -> "INCOMPLETE_STUCK"
         failureDiagnostic.contains("error", ignoreCase = true) -> "INCOMPLETE_MODEL_ERROR"
         else -> "INCOMPLETE_LOOP_CAP"
