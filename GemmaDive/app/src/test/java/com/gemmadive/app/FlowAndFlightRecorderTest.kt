@@ -466,4 +466,100 @@ class FlowAndFlightRecorderTest {
     assertTrue("Expected targetDetail 'on url=example.com' in 3. ACTIONED, got:\n$report", report.contains("on url=example.com"))
     assertFalse("Must never show '(zero OS/UI actions executed)' when URL action ran", report.contains("(zero OS/UI actions executed)"))
   }
+
+  @Test
+  fun v172_chatSearchChainingGuardrailsSovHinglishPhoneticNamesAndComposeBoxIsolation() {
+    // 1. Hinglish SOV + ASR homophone "chart" ("Ishan Bakshi ki chart PE click Karo") parses explicit chat target
+    val sovParsed = InAppTabResolver.parseInAppIntent("Ishan Bakshi ki chart PE click Karo")
+    assertNotNull("Expected SOV Hinglish chat-open intent to parse", sovParsed)
+    assertTrue(sovParsed!!.isExplicitChatTarget)
+    assertEquals("Ishan Bakshi", sovParsed.targetQuery)
+
+    val sovOpen = InAppTabResolver.parseInAppIntent("Ishaan ki chat kholo")
+    assertNotNull(sovOpen)
+    assertTrue(sovOpen!!.isExplicitChatTarget)
+    assertEquals("Ishaan", sovOpen.targetQuery)
+
+    val possessiveEn = InAppTabResolver.parseInAppIntent("open Ishan Bakshi's chat")
+    assertNotNull(possessiveEn)
+    assertTrue(possessiveEn!!.isExplicitChatTarget)
+    assertEquals("Ishan Bakshi", possessiveEn.targetQuery)
+
+    // 2. Phonetic doubled-letter resilience ("open Chat by Ishaan" <-> "Ishan Bakshi · Yesterday")
+    val listScreen = listOf(
+      DiveElement(index = 2, kind = "ImageButton", label = "Search", cx = 1280, cy = 180, clickable = true, identifier = "menuitem_search"),
+      DiveElement(index = 4, kind = "Button", label = "Links", cx = 540, cy = 320, clickable = true, identifier = "search_filter_chip_links"),
+      DiveElement(index = 5, kind = "ViewGroup", label = "Ask Meta AI: Ishaan", cx = 720, cy = 480, clickable = true),
+      DiveElement(index = 12, kind = "LinearLayout", label = "*Romeo \u00B7 Yesterday", cx = 720, cy = 945, clickable = true, identifier = "contact_row_container"),
+      DiveElement(index = 18, kind = "LinearLayout", label = "Ishan Bakshi \u00B7 See you tomorrow", cx = 720, cy = 1640, clickable = true, identifier = "contact_row_container"),
+    )
+
+    // Search filter chips ("Links" with id="search_filter_chip_links") must NEVER be chosen as a Search bar!
+    val searchCtrl = ControlService.findBestSearchControl(listOf(listScreen[1]))
+    org.junit.Assert.assertNull("Filter chip 'Links' must never be mistaken for a Search input/button", searchCtrl)
+    assertEquals(2, ControlService.findBestSearchControl(listScreen)?.index)
+
+    // Search result picker with excludeSearchEchoes=true skips "Links" and "Ask Meta AI: Ishaan" and picks #18 "Ishan Bakshi"!
+    val phoneticHit = InAppTabResolver.findBestInAppControl(
+      targetQuery = "Ishaan",
+      elements = listScreen,
+      foregroundAppLabel = "Messenger",
+      excludeSearchEchoes = true,
+    )
+    assertNotNull("Expected phonetic match 'Ishaan' -> 'Ishan Bakshi'", phoneticHit)
+    assertEquals(18, phoneticHit!!.first.index)
+
+    // Direct Tier-0 InstantGrammar matches both "open Chat by Ishaan" and "Ishan Bakshi ki chart PE click Karo" in 1ms!
+    val tier0En = InstantGrammar.match("open Chat by Ishaan", listScreen, null, isOnHomeLauncher = false, foregroundAppLabel = "Messenger")
+    assertTrue(tier0En is InstantGrammar.InstantOp.TapElement && tier0En.element.index == 18)
+
+    val tier0Hi = InstantGrammar.match("Ishan Bakshi ki chart PE click Karo", listScreen, null, isOnHomeLauncher = false, foregroundAppLabel = "Messenger")
+    assertTrue(tier0Hi is InstantGrammar.InstantOp.TapElement && tier0Hi.element.index == 18)
+
+    // 3. Wrong-person row tap guard blocks tapping "*Romeo" (#12) when target is "Ishan Bakshi", while allowing Search (#2)
+    assertTrue(InAppTabResolver.isUnrelatedPersonRowTap("Ishan Bakshi", listScreen[3]))
+    assertFalse(InAppTabResolver.isUnrelatedPersonRowTap("Ishan Bakshi", listScreen[4]))
+    assertFalse(InAppTabResolver.isUnrelatedPersonRowTap("Ishaan", listScreen[4]))
+    assertFalse(InAppTabResolver.isUnrelatedPersonRowTap("Ishan Bakshi", listScreen[0]))
+
+    // 4. Compose field vs. Search field isolation: "Message" (id=entry) is a compose field and NEVER a search field!
+    val messageComposeBox = DiveElement(
+      index = 24,
+      kind = "EditText",
+      label = "Message",
+      cx = 640,
+      cy = 2940,
+      editable = true,
+      clickable = true,
+      identifier = "entry",
+    )
+    val realSearchInput = DiveElement(
+      index = 4,
+      kind = "EditText",
+      label = "Search\u2026",
+      cx = 853,
+      cy = 218,
+      editable = true,
+      clickable = true,
+      identifier = "search_input",
+    )
+    assertTrue(ControlService.isComposeOrMessageField(messageComposeBox))
+    assertFalse(ControlService.isSearchOrAddressField(messageComposeBox))
+    assertFalse(ControlService.isComposeOrMessageField(realSearchInput))
+    assertTrue(ControlService.isSearchOrAddressField(realSearchInput))
+
+    // 5. Single-utterance cross-app Hinglish chat chain splits into open_app + in-app chat open
+    assertEquals(
+      listOf("open_app ChatApp", "Ishan Bakshi ki chat kholo"),
+      CommandChainRunner.splitCrossAppWorkflow("ChatApp mein Ishan Bakshi ki chat kholo"),
+    )
+
+    // 6. English-ASR Hinglish homophones ("ronit Ke messages Holo", "chats par jao") stay accepted in active chain
+    assertTrue(CommandChainRunner.isLikelyChainedCommand("ronit Ke messages Holo", justWoke = false))
+    assertTrue(CommandChainRunner.isLikelyChainedCommand("chats par jao", justWoke = false))
+    val holoParsed = InAppTabResolver.parseInAppIntent("ronit Ke messages Holo")
+    assertNotNull(holoParsed)
+    assertTrue(holoParsed!!.isExplicitChatTarget)
+    assertEquals("ronit", holoParsed.targetQuery)
+  }
 }

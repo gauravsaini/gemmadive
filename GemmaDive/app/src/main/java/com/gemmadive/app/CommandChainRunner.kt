@@ -143,24 +143,24 @@ object CommandChainRunner {
 
   private val chainCommandWord = Regex(
     "\\b(?:open|open_app|launch|start|go|visit|browse|navigate|tap|click|press|select|choose|" +
-      "type|write|enter|input|send|message|text|reply|post|tweet|submit|search|find|look|" +
+      "type|write|enter|input|send|messages?|texts?|chats?|charts?|dms?|reply|post|tweet|submit|search|find|look|" +
       "copy|paste|clear|replace|hold|long_press|share|" +
       "turn|enable|disable|toggle|switch|scroll|swipe|up|down|left|right|bottom|top|" +
-      "back|home|recents|recent|switcher|overview|close|check|show|read|play|pause|call|" +
-      "set|delete|remove|next|done|stop|cancel|wait|again|repeat|more|" +
-      "karo|kr|kholo|khol|bhejo|bhej|likho|dabao|chalo|band|wapas|peeche|neeche|upar|" +
+      "back|home|recents|recent|switcher|overview|close|check|show|read|play|pause|calls?|" +
+      "set|settings?|notifications?|tabs?|links?|delete|remove|next|done|stop|cancel|wait|again|repeat|more|" +
+      "karo|kr|kholo|khol|kolo|holo|callo|bhejo|bhej|likho|dabao|jao|chalo|nikalo|band|wapas|peeche|neeche|upar|" +
       "dikhao|dekho|saaf|mitao|khojo|dhoondo|dhoondho|karke)\\b",
     RegexOption.IGNORE_CASE,
   )
 
   private val splitRightActionVerb = Regex(
     "\\b(?:open|open_app|launch|start|go|visit|browse|navigate|tap|click|press|select|choose|" +
-      "type|write|enter|input|send|message|text|reply|post|tweet|submit|search|find|look|" +
+      "type|write|enter|input|send|messages?|texts?|chats?|charts?|dms?|reply|post|tweet|submit|search|find|look|" +
       "copy|paste|clear|replace|hold|long_press|share|" +
       "turn|enable|disable|toggle|switch|scroll|swipe|" +
-      "back|home|recents|recent|switcher|overview|close|check|show|read|play|pause|call|" +
+      "back|home|recents|recent|switcher|overview|close|check|show|read|play|pause|calls?|" +
       "set|delete|remove|next|done|stop|cancel|wait|again|repeat|" +
-      "karo|kr|kholo|khol|bhejo|bhej|likho|dabao|chalo|band|wapas|peeche|neeche|upar|" +
+      "karo|kr|kholo|khol|kolo|holo|callo|bhejo|bhej|likho|dabao|jao|chalo|nikalo|band|wapas|peeche|neeche|upar|" +
       "dikhao|dekho|saaf|mitao|khojo|dhoondo|dhoondho|karke)\\b",
     RegexOption.IGNORE_CASE,
   )
@@ -170,7 +170,7 @@ object CommandChainRunner {
   )
   private val dailyFlowTriggerRegex = Regex(
     "\\b(?:copy|paste|clear|replace|share|karke|kar\\s+ke|aur\\s+phir|and\\s+then|uske\\s+baad|phir|then|aur|and|" +
-      "dikhao|dekho|saaf|mitao|mein\\s+paste|paste\\s+in|pe\\s+bhejo|par\\s+bhejo)\\b",
+      "dikhao|dekho|saaf|mitao|mein\\s+|paste\\s+in|pe\\s+bhejo|par\\s+bhejo)\\b",
     RegexOption.IGNORE_CASE,
   )
   private val uiFieldTargetWords = setOf(
@@ -347,6 +347,18 @@ object CommandChainRunner {
           return listOf("open_app $app", "search $query")
         }
       }
+
+    // 5. "<App> mein <person ki chat kholo / pe click karo>" -> open app first, then open in-app chat
+    Regex(
+      "^(.+?)\\s+(?:mein|me)\\s+(.+?\\s+(?:(?:ki|ka|ke)\\s+(?:chats?|chart|conversation|messages?)\\b.*|(?:pe|par)\\s+(?:click|tap)\\s+karo|kholo))$",
+      RegexOption.IGNORE_CASE,
+    ).matchEntire(c)?.let { m ->
+      val app = ControlService.cleanAppQuery(m.groupValues[1])
+      val subCmd = m.groupValues[2].trim()
+      if (app.isNotEmpty() && subCmd.isNotEmpty() && !isUiFieldNoun(app)) {
+        return listOf("open_app $app", subCmd)
+      }
+    }
 
     return null
   }

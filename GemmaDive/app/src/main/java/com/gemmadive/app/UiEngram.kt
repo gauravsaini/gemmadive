@@ -151,9 +151,10 @@ object UiEngram {
   private val lock = Any()
   @Volatile private var mmap: MappedByteBuffer? = null
   private val bgFlushScheduled = java.util.concurrent.atomic.AtomicBoolean(false)
-  // ~37 KB L1-resident header mirror: rejects probe misses lock-free without touching UFS mmap.
+  // ~37 KB L1-resident header & write-through SlotRecord mirror: zero UFS mmap page/UTF-8 reads on route().
   private val headerFps = LongArray(TOTAL_SLOTS)
   private val headerOrders = ByteArray(TOTAL_SLOTS)
+  private val ramSlots = arrayOfNulls<SlotRecord>(TOTAL_SLOTS)
 
   fun init(context: Context) {
     if (mmap != null) return
@@ -188,8 +189,11 @@ object UiEngram {
           }
           for (i in 0 until TOTAL_SLOTS) {
             val base = HEADER_BYTES + i * SLOT_BYTES
-            headerFps[i] = buf.getLong(base)
-            headerOrders[i] = buf.get(base + 8)
+            val fp = buf.getLong(base)
+            val ord = buf.get(base + 8)
+            headerFps[i] = fp
+            headerOrders[i] = ord
+            ramSlots[i] = if (fp != 0L) decodeSlotBody(buf, base, fp, ord.toInt()) else null
           }
           mmap = buf
           if (!forceRebind) {
@@ -234,7 +238,6 @@ object UiEngram {
     val stripped = stripSlotPayload(instruction, slot)
     val normStripped = stripped.trim()
     val qInt8 = embedTextInt8("$verb $stripped")
-    val qVec = dequantizeToRmsFloat(qInt8)
     // For non-English/unclassified verbs ("act"), mix the Unicode instruction stem so distinct
     // multilingual commands on the same screen (e.g. Spanish/Hindi/Arabic/Japanese) never collide.
     val verbKey = if (verb == "act") strHash64(stripped) else strHash64(verb)
@@ -252,7 +255,7 @@ object UiEngram {
       prev2 = prev2,
       verb = verb,
       payloadSlot = slot,
-      queryVec = qVec,
+      queryVec = EMPTY_FLOAT_VEC,
       ngram1 = if (h1 == 0L) 1L else h1,
       ngram2 = if (h2 == 0L) 2L else h2,
       ngram3 = if (h3 == 0L) 3L else h3,
@@ -464,10 +467,10 @@ object UiEngram {
       var maxDot: Float,
     )
 
-    val groups = LinkedHashMap<String, CandidateGroup>()
     var hitsFound = false
     // Lock-free L1 pre-filter: skip synchronized(lock) and MappedByteBuffer entirely on misses.
-    for ((order, fp) in ngrams) {
+    for (nIdx in ngrams.indices) {
+      val (order, fp) = ngrams[nIdx]
       for (head in HEAD_MODS.indices) {
         val slotIdx = slotIndex(fp, order, head)
         if (headerFps[slotIdx] == fp && headerOrders[slotIdx].toInt() == order) {
@@ -479,21 +482,56 @@ object UiEngram {
     }
     if (!hitsFound) return null
 
+    val groups = ArrayList<CandidateGroup>(4)
     val qInt8 = if (ctx.queryVecInt8.size == VEC_DIM) ctx.queryVecInt8 else quantizeVec(ctx.queryVec)
     synchronized(lock) {
-      for ((order, fp) in ngrams) {
+      for (nIdx in ngrams.indices) {
+        val (order, fp) = ngrams[nIdx]
         for (head in HEAD_MODS.indices) {
           val slotIdx = slotIndex(fp, order, head)
           if (headerFps[slotIdx] != fp || headerOrders[slotIdx].toInt() != order) continue
           val rec = readSlotMatching(buf, slotIdx, fp, order) ?: continue
-          val sig = "${rec.order}|${rec.actionKind}|${rec.selectorId}|${rec.selectorKind}|${rec.selectorLabel}|${rec.extra}"
-          val dot = int8CosineGate(qInt8, rec.keyVec)
-          val existing = groups[sig]
+          var existing: CandidateGroup? = null
+          for (gIdx in groups.indices) {
+            val g = groups[gIdx]
+            val gr = g.rec
+            if (gr.order == rec.order &&
+              gr.actionKind == rec.actionKind &&
+              gr.selectorId == rec.selectorId &&
+              gr.selectorKind == rec.selectorKind &&
+              gr.selectorLabel == rec.selectorLabel &&
+              gr.extra == rec.extra
+            ) {
+              existing = g
+              break
+            }
+          }
           if (existing == null) {
-            groups[sig] = CandidateGroup(rec, 1, dot)
+            val dot = int8CosineGate(qInt8, rec.keyVec)
+            groups.add(CandidateGroup(rec, 1, dot))
           } else {
             existing.headVotes += 1
-            if (dot > existing.maxDot) existing.maxDot = dot
+            if (existing.rec.keyVec !== rec.keyVec) {
+              val dot = int8CosineGate(qInt8, rec.keyVec)
+              if (dot > existing.maxDot) existing.maxDot = dot
+            }
+          }
+        }
+        // If order-3 achieved unanimous 4-head consensus with >= 2 hits and >= 0.98 gate, lower orders cannot beat it unless a lower order has strictly more hits.
+        if (order == 3 && groups.size == 1) {
+          val top3 = groups[0]
+          if (top3.headVotes == HEAD_MODS.size && top3.rec.hits >= 2 && top3.rec.failures == 0 && top3.maxDot >= 0.98f) {
+            var lowerHasHigherHits = false
+            for (mIdx in (nIdx + 1) until ngrams.size) {
+              val (loOrd, loFp) = ngrams[mIdx]
+              val s0 = slotIndex(loFp, loOrd, 0)
+              val loRec = ramSlots[s0]
+              if (loRec != null && loRec.fingerprint == loFp && loRec.hits > top3.rec.hits) {
+                lowerHasHigherHits = true
+                break
+              }
+            }
+            if (!lowerHasHigherHits) break
           }
         }
       }
@@ -501,7 +539,8 @@ object UiEngram {
 
     val richWeb = isWebBrowser && isRichWebPage(elements, directTargets, labeledClickableCount)
     var bestDecision: EngramDecision? = null
-    for (group in groups.values) {
+    for (gIdx in groups.indices) {
+      val group = groups[gIdx]
       val rec = group.rec
       val resolved = resolveLiveAction(
         rec = rec,
@@ -576,6 +615,7 @@ object UiEngram {
           focusedField = focusedField,
           queryVec = ctx.queryVec,
           maxControls = maxLaneBControls,
+          queryVecInt8 = ctx.queryVecInt8,
         )
       } else emptyList()
 
@@ -977,6 +1017,7 @@ object UiEngram {
     focusedField: DiveElement?,
     queryVec: FloatArray,
     maxControls: Int = LANE_B_DEFAULT_CONTROLS,
+    queryVecInt8: ByteArray = ByteArray(0),
   ): List<DiveElement> {
     val cap = maxControls.coerceAtLeast(4)
     if (elements.size <= cap) return elements
@@ -992,6 +1033,9 @@ object UiEngram {
     elements.filter { it.editable }.take(if (compact) 2 else 3).forEach {
       if (mustKeep.size < cap) mustKeep.add(it.index)
     }
+    ControlService.findBestSearchControl(elements)?.let { searchEl ->
+      if (mustKeep.size < cap) mustKeep.add(searchEl.index)
+    }
     if (focusedField != null) {
       elements.filter {
         val words = "${it.label} ${it.identifier}".lowercase()
@@ -1001,7 +1045,7 @@ object UiEngram {
       }
     }
 
-    val qQuant = quantizeVec(queryVec)
+    val qQuant = if (queryVecInt8.size == VEC_DIM) queryVecInt8 else quantizeVec(queryVec)
     val scratchAcc = IntArray(VEC_DIM)
     val scratchBytes = ByteArray(VEC_DIM)
     val candidates = ArrayList<DiveElement>(elements.size)
@@ -1040,9 +1084,32 @@ object UiEngram {
     return elements.filter { it.index in picked }
   }
 
+  private fun hasNoSlotOrHigherPriorityVerb(lower: String): Boolean {
+    return '"' !in lower && '\'' !in lower && '\u201c' !in lower && '\u201d' !in lower &&
+      !lower.contains("send") && !lower.contains("message") && !lower.contains("reply") &&
+      !lower.contains("bhej") && !lower.contains("search") && !lower.contains("find") &&
+      !lower.contains("khoj") && !lower.contains("dhoond") && !lower.contains("visit") &&
+      !lower.contains("http") && !lower.contains("www.") && !lower.contains("type") &&
+      !lower.contains("write") && !lower.contains("likh") && !lower.contains("saying") &&
+      !lower.contains("toggle") && !lower.contains("turn ") && !lower.contains("enable") &&
+      !lower.contains("disable")
+  }
+
   private fun extractVerbAndSlot(instruction: String): Pair<String, String> {
     val clean = instruction.trim()
     val lower = clean.lowercase()
+    if (hasNoSlotOrHigherPriorityVerb(lower)) {
+      when {
+        lower.startsWith("tap ") || lower.startsWith("click ") || lower.startsWith("select ") || lower.startsWith("press ") ->
+          return "tap" to ""
+        lower.startsWith("open ") || lower.startsWith("launch ") ->
+          return "open" to ""
+        lower.startsWith("scroll ") || lower.startsWith("swipe ") ->
+          return "scroll" to ""
+        lower == "back" || lower.startsWith("go back") ->
+          return "back" to ""
+      }
+    }
     val verb = when {
       RE_VERB_SEND.containsMatchIn(lower) -> "send"
       RE_VERB_SEARCH.containsMatchIn(lower) -> "search"
@@ -1106,9 +1173,12 @@ object UiEngram {
     }
   }
 
+  private val EMPTY_FLOAT_VEC = FloatArray(0)
+  private val tlEmbedAcc = ThreadLocal.withInitial { IntArray(VEC_DIM) }
+
   /** Pure integer trigram embedding -> Int8 [-127..127] without intermediate StringBuilder or FloatArray. */
   internal fun embedTextInt8(text: String): ByteArray {
-    val acc = IntArray(VEC_DIM)
+    val acc = tlEmbedAcc.get() ?: IntArray(VEC_DIM)
     val out = ByteArray(VEC_DIM)
     embedTextInt8Into(acc, out, text)
     return out
@@ -1124,13 +1194,26 @@ object UiEngram {
     var prevSpace = true
     for (i in text.indices) {
       val ch = text[i]
-      val keep = ch.isLetterOrDigit() || ch == '{' || ch == '}'
-      if (keep) {
-        chars[len++] = ch.lowercaseChar()
-        prevSpace = false
-      } else if (!prevSpace) {
-        chars[len++] = ' '
-        prevSpace = true
+      val cCode = ch.code
+      if (cCode < 128) {
+        val low = if (cCode in 65..90) (cCode + 32).toChar() else ch
+        val keepAscii = (low in 'a'..'z') || (low in '0'..'9') || low == '{' || low == '}'
+        if (keepAscii) {
+          chars[len++] = low
+          prevSpace = false
+        } else if (!prevSpace) {
+          chars[len++] = ' '
+          prevSpace = true
+        }
+      } else {
+        val keep = ch.isLetterOrDigit()
+        if (keep) {
+          chars[len++] = ch.lowercaseChar()
+          prevSpace = false
+        } else if (!prevSpace) {
+          chars[len++] = ' '
+          prevSpace = true
+        }
       }
     }
     if (!prevSpace) chars[len++] = ' '
@@ -1238,27 +1321,34 @@ object UiEngram {
     val macroNextOrder: Int = 0,
   )
 
-  /** Fast 9-byte header probe: skips ByteArray/UTF-8 decoding on empty or non-matching slots. */
+  /** L1 write-through RAM lookup with UFS mmap fallback: zero UTF-8/ByteArray allocations or msync stalls. */
   private fun readSlotMatching(
     buf: MappedByteBuffer,
     slotIdx: Int,
     expectedFp: Long,
     expectedOrder: Int,
   ): SlotRecord? {
+    val cached = ramSlots[slotIdx]
+    if (cached != null) {
+      return if (cached.fingerprint == expectedFp && cached.order == expectedOrder) cached else null
+    }
+    if (headerFps[slotIdx] != expectedFp || headerOrders[slotIdx].toInt() != expectedOrder) return null
     val base = HEADER_BYTES + slotIdx * SLOT_BYTES
     val fp = buf.getLong(base)
     if (fp != expectedFp) return null
     val order = buf.get(base + 8).toInt()
     if (order != expectedOrder) return null
-    return decodeSlotBody(buf, base, fp, order)
+    return decodeSlotBody(buf, base, fp, order)?.also { ramSlots[slotIdx] = it }
   }
 
   private fun readSlot(buf: MappedByteBuffer, slotIdx: Int): SlotRecord? {
+    ramSlots[slotIdx]?.let { return it }
+    if (headerFps[slotIdx] == 0L) return null
     val base = HEADER_BYTES + slotIdx * SLOT_BYTES
     val fp = buf.getLong(base)
     if (fp == 0L) return null
     val order = buf.get(base + 8).toInt()
-    return decodeSlotBody(buf, base, fp, order)
+    return decodeSlotBody(buf, base, fp, order)?.also { ramSlots[slotIdx] = it }
   }
 
   private fun decodeSlotBody(
@@ -1324,6 +1414,7 @@ object UiEngram {
     buf.put(raw)
     headerFps[slotIdx] = rec.fingerprint
     headerOrders[slotIdx] = rec.order.toByte()
+    ramSlots[slotIdx] = rec
     scheduleBackgroundFlush()
   }
 
@@ -1361,7 +1452,9 @@ object UiEngram {
     var h = -3750763034362895579L
     val end = min(s.length, limit)
     for (i in 0 until end) {
-      h = (h xor s[i].lowercaseChar().code.toLong()) * 1099511628211L
+      val ch = s[i]
+      val code = if (ch in 'A'..'Z') ch.code + 32 else if (ch.code < 128) ch.code else ch.lowercaseChar().code
+      h = (h xor code.toLong()) * 1099511628211L
     }
     return mix64(h)
   }

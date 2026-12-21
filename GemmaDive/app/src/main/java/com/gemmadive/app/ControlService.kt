@@ -816,9 +816,11 @@ class ControlService : AccessibilityService() {
       kind.lowercase() in actionableKinds
     val scrollable = node.isScrollable
     val checked = if (node.isCheckable) node.isChecked else null
-    val text = cleanText(node.text?.toString(), 64)
+    val showingHint = editable && node.isShowingHintText
+    val rawNodeText = node.text?.toString()
+    val text = if (showingHint) "" else cleanText(rawNodeText, 64)
     val desc = cleanText(node.contentDescription?.toString(), 48)
-    val hint = cleanText(node.hintText?.toString(), 48)
+    val hint = cleanText((node.hintText ?: if (showingHint) rawNodeText else null)?.toString(), 48)
     val state = if (Build.VERSION.SDK_INT >= 30) {
       cleanText(node.stateDescription?.toString(), 24)
     } else ""
@@ -837,7 +839,7 @@ class ControlService : AccessibilityService() {
         else -> "$base (${if (checked) "on" else "off"})"
       }
       val isSensitive = editable && DiveInputEditor.isSensitiveNode(node)
-      val value = if (editable && !isSensitive && text.isNotEmpty() && text != hint && text != desc) text else ""
+      val value = if (editable && !isSensitive && text.isNotEmpty() && !text.equals(hint, ignoreCase = true) && !text.equals(desc, ignoreCase = true)) text else ""
       val element = DiveElement(
         index = 0,
         kind = kind,
@@ -1249,9 +1251,13 @@ class ControlService : AccessibilityService() {
           val dy = maxOf(0, fr.top - r.bottom, r.top - fr.bottom)
           if (dx <= 640 && dy <= 420) {
             val viewId = (n.viewIdResourceName ?: "").substringAfterLast('/').lowercase()
-            val label = listOfNotNull(n.text, n.contentDescription, viewId)
-              .joinToString(" ").trim().lowercase()
-            val words = label.split(Regex("[^a-z]+")).filter { it.isNotEmpty() }
+            val visibleLabel = listOfNotNull(n.text, n.contentDescription)
+              .map { it.toString().trim() }
+              .filter { it.isNotEmpty() }
+              .joinToString(" ")
+              .lowercase()
+            val candidateSource = if (visibleLabel.isNotEmpty()) visibleLabel else viewId
+            val words = candidateSource.split(Regex("[^a-z]+")).filter { it.isNotEmpty() }
             if (words.none { it in nonSubmitWords } && words.any { it in nearbySubmitWords }) {
               val rightBonus = if (r.centerX() >= fr.right - 24) 120 else 0
               val score = 1000 + rightBonus - dx - dy * 2 - (r.width() + r.height()) / 20
@@ -1381,11 +1387,13 @@ class ControlService : AccessibilityService() {
     val r = Rect()
     target.getBoundsInScreen(r)
     val cls = (target.className?.toString() ?: "").substringAfterLast('.')
-    val hint = cleanText(target.hintText?.toString(), 48)
+    val showingHint = target.isShowingHintText
+    val rawTargetText = target.text?.toString()
+    val hint = cleanText((target.hintText ?: if (showingHint) rawTargetText else null)?.toString(), 48)
     val desc = cleanText(target.contentDescription?.toString(), 48)
-    val text = cleanText(target.text?.toString(), 60)
+    val text = if (showingHint) "" else cleanText(rawTargetText, 60)
     val label = firstNonBlank(hint, desc, text, "Text field")
-    val value = text.takeIf { it.isNotEmpty() && it != hint && it != desc }.orEmpty()
+    val value = text.takeIf { it.isNotEmpty() && !it.equals(hint, ignoreCase = true) && !it.equals(desc, ignoreCase = true) }.orEmpty()
     val sw = screenWidth
     val sh = screenHeight
     val clamped = clampVisibleBounds(r.left, r.top, r.right, r.bottom, sw, sh, minVisiblePct = 20)
@@ -2165,39 +2173,102 @@ class ControlService : AccessibilityService() {
    * Focuses/taps the search bar or search icon, waits up to 180ms for focus, replaces/commits
    * `query`, and triggers IME Search / Enter in a single turn.
    */
+  /**
+   * Submit IME Search/Go action strictly via Editor/IME keyboard action without clicking
+   * arbitrary nearby app buttons (such as filter chips like "Links" or chat "Send" buttons).
+   */
+  private fun submitSearchImeOnly(targetNode: AccessibilityNodeInfo?): Boolean {
+    val root = rootInActiveWindow ?: return false
+    val beforeSig = quickSignature(root)
+    val beforeFocus = focusedEditable()
+    val hadFocus = beforeFocus != null
+    val beforeValue = beforeFocus?.value?.trim().orEmpty()
+    if (DiveInputEditor.performImeEnter(this, targetNode)) {
+      if (awaitSubmitEffect(beforeSig, beforeValue, hadFocus, 220)) return true
+    }
+    if (targetNode != null && targetNode.performAction(
+        AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id
+      )
+    ) {
+      Log.d(TAG, "search submit via ACTION_IME_ENTER")
+      if (awaitSubmitEffect(beforeSig, beforeValue, hadFocus, 220)) return true
+    }
+    val searchImeWords = setOf("search", "go", "done", "enter")
+    try {
+      for (w in windows) {
+        if (w.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD) {
+          val key = w.root?.let { imeRoot ->
+            val stack = ArrayDeque<AccessibilityNodeInfo>()
+            stack.add(imeRoot)
+            var hit: AccessibilityNodeInfo? = null
+            while (stack.isNotEmpty() && hit == null) {
+              val n = stack.removeLast()
+              val txt = (n.text ?: n.contentDescription)?.toString()?.trim()?.lowercase().orEmpty()
+              val toks = txt.split(Regex("[^a-z]+")).filter { it.isNotEmpty() }
+              if (n.isClickable && n.isVisibleToUser && toks.any { it in searchImeWords }) {
+                hit = n
+              } else {
+                for (i in 0 until n.childCount) n.getChild(i)?.let { stack.add(it) }
+              }
+            }
+            hit
+          }
+          if (key != null) {
+            markOwnAction()
+            markOwnType()
+            if (key.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return true
+          }
+        }
+      }
+    } catch (_: Exception) {}
+    return false
+  }
+
   fun executeCompoundSearch(
     query: String,
     elements: List<DiveElement>,
     focusedField: DiveElement?,
+    submitIme: Boolean = true,
   ): Boolean = withOwnAction(alsoTypes = true) {
     val q = query.trim()
     if (q.isEmpty()) return@withOwnAction false
     if (!isDeviceInteractiveAndUnlocked()) return@withOwnAction false
     if (NavigationGuard.isBlockedSecurityPackage(foregroundPackage())) return@withOwnAction false
 
-    var readyFocus = focusedField ?: focusedEditable()
+    var readyFocus = (focusedField ?: focusedEditable())?.takeIf { isSearchOrAddressField(it) }
+    var clickedSearchControl: DiveElement? = null
     if (readyFocus == null) {
-      val searchControl = findBestSearchControl(elements)
-        ?: InAppTabResolver.findBestInAppControl("search", elements, foregroundLabel())?.first
-      if (searchControl != null) {
-        clickElement(searchControl)
-        readyFocus = awaitFocusedEditable(180) ?: awaitFocusedEditable(140)
+      val searchControl = (findBestSearchControl(elements)
+        ?: InAppTabResolver.findBestInAppControl("search", elements, foregroundLabel())?.first)
+        ?.takeIf { !isComposeOrMessageField(it) }
+        ?: return@withOwnAction false
+      clickedSearchControl = searchControl
+      clickElement(searchControl)
+      readyFocus = awaitFocusedEditable(240) ?: awaitFocusedEditable(180)
+      if (readyFocus == null && searchControl.editable) {
+        readyFocus = searchControl
       }
     }
-    if (readyFocus == null && findEditable(rootInActiveWindow ?: return@withOwnAction false) == null) {
+    if (readyFocus == null || isComposeOrMessageField(readyFocus)) {
       return@withOwnAction false
     }
 
     markOwnType()
-    val root = rootInActiveWindow
-    val targetNode = root?.let { findFocusedEditable(it) ?: findEditable(it) }
-    if (targetNode != null && DiveInputEditor.isSensitiveNode(targetNode)) return@withOwnAction false
+    val root = rootInActiveWindow ?: return@withOwnAction false
+    val targetNode = findFocusedEditable(root)
+      ?: clickedSearchControl?.takeIf { it.editable }?.let { findLiveNodeForElement(it) }
+      ?: findLiveNodeForElement(readyFocus)
+      ?: return@withOwnAction false
+    if (DiveInputEditor.isSensitiveNode(targetNode)) return@withOwnAction false
 
-    val typedOk = DiveInputEditor.replaceAllText(this, targetNode, q) || typeText(q)
+    val typedOk = DiveInputEditor.replaceAllText(this, targetNode, q) ||
+      DiveInputEditor.commitText(this, targetNode, q)
     if (!typedOk) return@withOwnAction false
 
     CompanionStatus.reportAction("Search \"$q\"")
-    pressEnter()
+    if (submitIme) {
+      submitSearchImeOnly(targetNode)
+    }
     true
   }
 
@@ -2298,30 +2369,62 @@ class ControlService : AccessibilityService() {
       return null
     }
 
+    private val COMPOSE_FIELD_REGEX = Regex(
+      "(?:^|[\\s_/.-])(?:message|messages|msg|reply|comment|comments|compose|caption|chat_input|chat_text_edit|entry|post_text|tweet|mail_body)(?:$|[\\s_/.-])",
+      RegexOption.IGNORE_CASE,
+    )
+    private val SEARCH_OR_URL_FIELD_REGEX = Regex(
+      "(?:^|[\\s_/.-])(?:search|menuitem_search|search_bar|search_box|search_input|search_src_text|find|filter|query|lookup|url|url_bar|address|omnibox|explore)(?:$|[\\s_/.-])",
+      RegexOption.IGNORE_CASE,
+    )
+
+    /** True when an editable or control is a message/comment/reply compose box (never a Search bar). */
+    fun isComposeOrMessageField(el: DiveElement?): Boolean {
+      if (el == null) return false
+      val combined = "${el.label} ${el.identifier}"
+      return COMPOSE_FIELD_REGEX.containsMatchIn(combined) &&
+        !SEARCH_OR_URL_FIELD_REGEX.containsMatchIn(combined)
+    }
+
+    /** True only when `el` is an editable Search, Filter, or URL/Address input (never a chat compose field). */
+    fun isSearchOrAddressField(el: DiveElement?): Boolean {
+      if (el == null || !el.editable) return false
+      if (isComposeOrMessageField(el)) return false
+      return findBestSearchControl(listOf(el)) != null ||
+        SEARCH_OR_URL_FIELD_REGEX.containsMatchIn("${el.label} ${el.identifier}")
+    }
+
+    private val SEARCH_ID_REGEX = Regex(
+      "(?:^|_)(?:search|menuitem_search|search_bar|search_box|search_input|search_src_text|url_bar|omnibox)(?:_|$)",
+      RegexOption.IGNORE_CASE,
+    )
+    private val SEARCH_LABEL_REGEX = Regex(
+      "\\b(?:search|find|type\\s+url|enter\\s+address|ask\\s+meta\\s+ai\\s+or\\s+search)\\b",
+      RegexOption.IGNORE_CASE,
+    )
+    private val FILTER_CHIP_WORDS = setOf(
+      "links", "photos", "videos", "unread", "audio", "documents", "gifs", "stickers", "polls",
+    )
+
     fun findBestSearchControl(elements: List<DiveElement>): DiveElement? {
-      val searchIdRegex = Regex(
-        "(?:^|_)(?:search|menuitem_search|search_bar|search_box|search_src_text|url_bar|omnibox)(?:_|$)",
-        RegexOption.IGNORE_CASE,
-      )
-      val searchLabelRegex = Regex(
-        "\\b(?:search|find|type\\s+url|enter\\s+address|ask\\s+meta\\s+ai\\s+or\\s+search)\\b",
-        RegexOption.IGNORE_CASE,
-      )
-      return elements
-        .filter { it.enabled && it.actionable }
-        .mapNotNull { el ->
-          val idHit = searchIdRegex.containsMatchIn(el.identifier)
-          val labelHit = searchLabelRegex.containsMatchIn(el.label)
-          if (!idHit && !labelHit) null
-          else {
-            val score = (if (idHit) 70 else 0) +
-              (if (labelHit) 60 else 0) +
-              (if (el.editable) 25 else 0)
-            el to score
-          }
+      var bestEl: DiveElement? = null
+      var bestScore = 0
+      for (i in elements.indices) {
+        val el = elements[i]
+        if (!el.enabled || !el.actionable || isComposeOrMessageField(el)) continue
+        if (!el.editable && el.label.trim().lowercase() in FILTER_CHIP_WORDS) continue
+        val idHit = el.identifier.isNotEmpty() && SEARCH_ID_REGEX.containsMatchIn(el.identifier)
+        val labelHit = el.label.isNotEmpty() && SEARCH_LABEL_REGEX.containsMatchIn(el.label)
+        if (!idHit && !labelHit) continue
+        val score = (if (idHit) 70 else 0) +
+          (if (labelHit) 60 else 0) +
+          (if (el.editable) 25 else 0)
+        if (score > bestScore) {
+          bestScore = score
+          bestEl = el
         }
-        .maxByOrNull { it.second }
-        ?.first
+      }
+      return bestEl
     }
 
     /**

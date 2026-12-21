@@ -153,6 +153,12 @@ object LifecycleFlightRecorder {
     }
   }
 
+  /** Return all raw ASR candidates captured for the currently executing step (for phonetic/spelling fallback). */
+  fun activeUtteranceCandidates(): List<String> = synchronized(lock) {
+    val step = activeStep ?: return@synchronized emptyList()
+    findUtteranceLocked(step.utteranceId)?.candidates.orEmpty()
+  }
+
   private fun notifyChanged() {
     try {
       onUpdated?.invoke()

@@ -58,7 +58,7 @@ Emit every action you can decide from this screen, in order, then stop. Ignore a
 internal const val SYSTEM_TEXT_LANE = """Control an Android phone from listed controls and Installed apps. Reply with ONE action line only:
 tap <n> | type "<text>" | copy [n|otp|link|email|phone] | paste [n] | clear [n] | replace [n] "<text>" | search "<q>" | open_app "<app>" | home | back | recents | enter | swipe <up|down|left|right> | done "<ok>"
 Controls use id:label|Role@x,y (B=button E=edit S1/S0=switch L=link T=text *=match !=disabled).
-Use home to return to Home Screen, back to go back, open_app "<app>" to launch an app from Installed apps (exact device UI name). Any spoken language/script is valid; always output English keywords. Stay in-app for visible tabs/chats."""
+Use home to return to Home Screen, back to go back, open_app "<app>" to launch an app from Installed apps (exact device UI name). Any spoken language/script is valid; always output English keywords. Stay in-app for visible tabs/chats. Never tap an unrelated person/item row when the requested name is not listed; emit search "<name>" (if Search is listed) or swipe up to scroll."""
 
 /**
  * Unified UI-Engram + Freefall AgentLoop:
@@ -171,15 +171,18 @@ class AgentLoop(
       return null
     }
     val m = Regex(
-      "^(?:send|message|text|reply|post|tweet|publish|submit)\\b(?:\\s+(.*))?$",
+      "^(?:send|message|text|reply|post|tweet|publish|submit|bhejo|bhej)\\b(?:\\s+(.*))?$",
       RegexOption.IGNORE_CASE
     ).matchEntire(last) ?: return null
     var payload = (m.groupValues.getOrNull(1) ?: "").trim().trim('"', '\'', '\u201c', '\u201d')
     payload = payload.replace(
+      Regex("^(?:karo|kr|kar\\s+do|bhejo|bhej\\s+do|likho)\\s+", RegexOption.IGNORE_CASE), ""
+    )
+    payload = payload.replace(
       Regex("^(?:him|her|them|me|us|a\\s+message|an?\\s+email)\\s+", RegexOption.IGNORE_CASE), ""
     )
     payload = payload.replace(Regex("^.*\\bsaying\\s+", RegexOption.IGNORE_CASE), "")
-    payload = payload.replace(Regex("^(?:it|that|this|the\\s+message|message|now)$", RegexOption.IGNORE_CASE), "")
+    payload = payload.replace(Regex("^(?:it|that|this|the\\s+message|message|now|karo|kr)$", RegexOption.IGNORE_CASE), "")
     return SendGoal(payload.trim().ifEmpty { null })
   }
 
@@ -192,25 +195,34 @@ class AgentLoop(
       .map { it.trim().trimEnd('.', '!', '?').trim() }
       .filter { it.isNotEmpty() }
     if (clauses.isEmpty()) return null
-    // Only auto-complete when any preceding clause was a bare "open <app>" (or single clause).
     if (clauses.size > 2) return null
     if (clauses.size == 2 && !clauses[0].startsWith("open ", ignoreCase = true)) return null
     val last = clauses.last()
-    val m = Regex("^(?:tap|click|press|select|choose)(?:\\s+on)?\\s+(.+)$", RegexOption.IGNORE_CASE)
-      .matchEntire(last) ?: return null
-    return m.groupValues[1].trim().trim('"', '\'', '\u201c', '\u201d')
+    if (terminalSendGoal(last) == null) {
+      InAppTabResolver.parseInAppIntent(last)?.takeIf { it.isExplicitChatTarget }?.targetQuery?.takeIf { it.length >= 2 }?.let {
+        return it
+      }
+    }
+    val rawTarget = Regex("^(?:tap|click|press|select|choose)(?:\\s+on)?\\s+(.+)$", RegexOption.IGNORE_CASE)
+      .matchEntire(last)?.groupValues?.get(1)
+      ?: Regex("^(.+?)\\s+(?:(?:pe|par|ko)\\s+)?(?:click\\s+karo|click\\s+kr|tap\\s+karo|tap\\s+kr|press\\s+karo|dabao|chuno|select\\s+karo)$", RegexOption.IGNORE_CASE)
+        .matchEntire(last)?.groupValues?.get(1)
+      ?: return null
+    return rawTarget.trim().trim('"', '\'', '\u201c', '\u201d')
       .replace(Regex("^the\\s+", RegexOption.IGNORE_CASE), "")
-      .replace(Regex("\\s+(?:button|option|tab|row|item)$", RegexOption.IGNORE_CASE), "")
+      .replace(Regex("\\s+(?:(?:ki|ka|ke)\\s+)?(?:chats?|chart|conversation|messages?|button|option|tab|row|item)$", RegexOption.IGNORE_CASE), "")
       .trim()
       .takeIf { it.length >= 2 }
   }
 
   private fun matchesTapGoal(goalTarget: String?, tappedEl: DiveElement?): Boolean {
     if (goalTarget == null || tappedEl == null) return false
+    if (tappedEl.editable || InAppTabResolver.isSearchEchoOrFilterControl(tappedEl)) return false
     val g = normalizeLabel(goalTarget)
     val full = normalizeLabel(tappedEl.label)
     val title = normalizeLabel(tappedEl.label.substringBefore(" \u00B7 "))
-    return title == g || full == g || (g.length >= 3 && title.startsWith(g))
+    if (title == g || full == g || (g.length >= 3 && title.startsWith(g))) return true
+    return InAppTabResolver.matchesPersonOrItemTarget(goalTarget, tappedEl.label)
   }
 
   private fun payloadMatches(goal: SendGoal, typed: String?): Boolean {
@@ -409,15 +421,19 @@ class AgentLoop(
         TaskRunResult(completed = false, dismissed = true, userIntervened = false)
       }
       InstantGrammar.InstantOp.Home -> {
+        val beforeSig = control.uiSignature()
         val ok = control.goHome()
         perf.addAction(elapsedMs(actStart))
+        if (ok) control.awaitSettled(beforeSig, minWaitMs = 45, maxWaitMs = 260)
         perf.addInstantHit()
         log("\u26A1 instant: home -> ${if (ok) "ok" else "failed"}")
         TaskRunResult(completed = ok, dismissed = false, userIntervened = false)
       }
       InstantGrammar.InstantOp.Back -> {
+        val beforeSig = control.uiSignature()
         val ok = control.goBack()
         perf.addAction(elapsedMs(actStart))
+        if (ok) control.awaitSettled(beforeSig, minWaitMs = 45, maxWaitMs = 260)
         perf.addInstantHit()
         InstantGrammar.recordExecuted(instantOp)
         log("\u26A1 instant: back -> ${if (ok) "ok" else "failed"}")
@@ -457,6 +473,15 @@ class AgentLoop(
         TaskRunResult(completed = ok, dismissed = false, userIntervened = false)
       }
       is InstantGrammar.InstantOp.TypeDirect -> {
+        if (initialFocused == null) {
+          val singleCompose = initialEls.singleOrNull {
+            it.editable && it.enabled && !ControlService.isSearchOrAddressField(it)
+          }
+          if (singleCompose != null) {
+            control.clickElement(singleCompose)
+            control.awaitFocusedEditable(220)
+          }
+        }
         val ok = control.typeText(instantOp.text)
         perf.addAction(elapsedMs(actStart))
         if (ok) {
@@ -551,7 +576,12 @@ class AgentLoop(
       }
       is InstantGrammar.InstantOp.CompoundSearch -> {
         val beforeSig = control.uiSignature()
-        val ok = control.executeCompoundSearch(instantOp.query, initialEls, initialFocused)
+        val ok = control.executeCompoundSearch(
+          query = instantOp.query,
+          elements = initialEls,
+          focusedField = initialFocused,
+          submitIme = control.foregroundHandlesWebLinks(),
+        )
         perf.addAction(elapsedMs(actStart), (perf.recordedSettleMs() - settleBeforeT0).coerceAtLeast(0.0))
         if (ok) {
           perf.addInstantHit()
@@ -590,8 +620,12 @@ class AgentLoop(
     if (seed.isNotEmpty()) log("correction of: $effective")
     val history = seed.toMutableList()
     val alreadyTapped = mutableSetOf<String>()
+    val preExecutedActionKeys = LinkedHashSet<String>()
     val sendGoal = terminalSendGoal(effective)
     val tapGoalTarget = terminalTapTarget(effective)
+    val explicitChatTarget = if (sendGoal == null) {
+      InAppTabResolver.parseInAppIntent(effective)?.takeIf { it.isExplicitChatTarget }?.targetQuery
+    } else null
     val isBareCompose = InstantGrammar.isBareComposeUtterance(effective)
     var lastTyped: String? = null
 
@@ -782,28 +816,135 @@ class AgentLoop(
         }
       }
 
-      // Fast 0-GPU in-app contact/chat auto-search when off-screen inside an app with a Search bar/icon.
+      // Fast 0-GPU in-app contact/chat auto-search (+ auto-back from another open thread + phonetic/ASR retry).
       if (!openedLead && !initialOnHome && taskUrl == null && !hasConnector) {
         val parsedInApp = InAppTabResolver.parseInAppIntent(effective)
         val searchTarget = parsedInApp?.targetQuery?.takeIf {
           it.length >= 2 && it.split(Regex("\\s+")).size <= 4 &&
             (parsedInApp.isExplicitChatTarget || !control.isKnownLauncherApp(it))
         }
-        val hasSearchUi = ControlService.findBestSearchControl(initialEls) != null
+        var searchObs = initialObs
+        var hasSearchUi = ControlService.findBestSearchControl(searchObs.elements) != null ||
+          ControlService.isSearchOrAddressField(searchObs.focused)
+
+        // If we are inside another open chat thread (Message box visible, no Search bar), check header or back out once.
+        if (searchTarget != null && parsedInApp.isExplicitChatTarget && !hasSearchUi &&
+          searchObs.elements.any { ControlService.isComposeOrMessageField(it) }
+        ) {
+          val topCap = (control.screenHeight / 4).coerceAtLeast(320)
+          val alreadyInTargetThread = searchObs.elements.any {
+            !it.editable && it.top <= topCap && InAppTabResolver.matchesPersonOrItemTarget(searchTarget, it.label)
+          }
+          if (alreadyInTargetThread) {
+            LifecycleFlightRecorder.recordDecision(0, "PRE_LOOP_FAST", "already inside target chat \"$searchTarget\"")
+            LifecycleFlightRecorder.recordAction(
+              command = "done \"chat ready\"",
+              status = "OK",
+              targetDetail = "chat=\"$searchTarget\" (already open)",
+            )
+            completed = true
+            log("done: chat \"$searchTarget\" already open")
+            return true
+          }
+          for (backTry in 1..2) {
+            val beforeBackSig = control.uiSignature()
+            val backStartNs = SystemClock.elapsedRealtimeNanos()
+            val backed = control.goBack()
+            val backActMs = elapsedMs(backStartNs)
+            perf.addAction(backActMs)
+            if (!backed) break
+            val setStartNs = SystemClock.elapsedRealtimeNanos()
+            control.awaitSettled(beforeBackSig, minWaitMs = 90, maxWaitMs = 360)
+            val backSetMs = elapsedMs(setStartNs)
+            if (control.foregroundPackage().orEmpty() != initialFgPkg) break
+            SpeculativeTreeCache.invalidate()
+            searchObs = control.observeTreeFast()
+            carryObs = searchObs
+            LifecycleFlightRecorder.recordDecision(0, "PRE_LOOP_FAST", "auto-back from open thread to list for \"$searchTarget\"")
+            LifecycleFlightRecorder.recordAction(
+              command = "back",
+              status = "OK",
+              actionMs = backActMs,
+              settleMs = backSetMs,
+              uiDiff = "uiChanged=${control.uiSignature() != beforeBackSig} els=${searchObs.elements.size}",
+              targetDetail = "global=BACK (return to list)",
+            )
+            val directAfterBack = InAppTabResolver.findBestInAppControl(
+              targetQuery = searchTarget,
+              elements = searchObs.elements,
+              foregroundAppLabel = initialFgLabel,
+              excludeSearchEchoes = true,
+            )
+            if (directAfterBack != null && directAfterBack.first.actionable) {
+              val el = directAfterBack.first
+              val beforeTapSig = control.uiSignature()
+              val tapStart = SystemClock.elapsedRealtimeNanos()
+              val tapped = control.clickElement(el)
+              val tapMs = elapsedMs(tapStart)
+              perf.addAction(tapMs)
+              if (tapped) {
+                val setTapNs = SystemClock.elapsedRealtimeNanos()
+                control.awaitSettled(beforeTapSig, minWaitMs = 55, maxWaitMs = 300)
+                LifecycleFlightRecorder.recordAction(
+                  command = "tap ${el.index}",
+                  resolvedElement = el,
+                  status = "OK",
+                  actionMs = tapMs,
+                  settleMs = elapsedMs(setTapNs),
+                  uiDiff = "uiChanged=${control.uiSignature() != beforeTapSig}",
+                )
+                perf.mode = "instant"
+                perf.addInstantHit()
+                log("\u26A1 instant list-tap after back: \"${el.label}\" -> ok")
+                completed = true
+                return true
+              }
+            }
+            hasSearchUi = ControlService.findBestSearchControl(searchObs.elements) != null ||
+              ControlService.isSearchOrAddressField(searchObs.focused)
+            if (hasSearchUi || !searchObs.elements.any { ControlService.isComposeOrMessageField(it) }) break
+          }
+        }
+
         if (searchTarget != null && hasSearchUi) {
+          val queryVariants = LinkedHashSet<String>()
+          queryVariants.add(searchTarget)
+          for (cand in LifecycleFlightRecorder.activeUtteranceCandidates()) {
+            InAppTabResolver.parseInAppIntent(cand)?.targetQuery?.trim()?.takeIf { it.length >= 2 }?.let {
+              if (queryVariants.none { prev -> prev.equals(it, ignoreCase = true) }) queryVariants.add(it)
+            }
+          }
+          val collapsedSpelling = searchTarget.split(Regex("\\s+")).joinToString(" ") { word ->
+            val col = InAppTabResolver.collapseRepeatedLetters(word)
+            if (word.firstOrNull()?.isUpperCase() == true && col.isNotEmpty()) {
+              col.replaceFirstChar { it.uppercaseChar() }
+            } else col
+          }.trim()
+          if (collapsedSpelling.length >= 3 && queryVariants.none { it.equals(collapsedSpelling, ignoreCase = true) }) {
+            queryVariants.add(collapsedSpelling)
+          }
+
           val beforeSearchSig = control.uiSignature()
           val settleBeforeSearch = perf.recordedSettleMs()
           val actStart = SystemClock.elapsedRealtimeNanos()
-          val searched = control.executeCompoundSearch(searchTarget, initialEls, initialFocused)
+          val searched = control.executeCompoundSearch(
+            query = searchTarget,
+            elements = searchObs.elements,
+            focusedField = searchObs.focused,
+            submitIme = false,
+          )
           val searchMs = elapsedMs(actStart)
           val nestedSearchSettle = (perf.recordedSettleMs() - settleBeforeSearch).coerceAtLeast(0.0)
           perf.addAction(searchMs, nestedSearchSettle)
           if (searched) {
+            var lastQuery = searchTarget
+            preExecutedActionKeys.add("search:${searchTarget.lowercase()}")
             history.add("search \"$searchTarget\" -> ok (in-app auto-search)")
             log("\u26A1 instant auto-search: \"$searchTarget\" -> ok")
             val settleStartS = SystemClock.elapsedRealtimeNanos()
-            control.awaitSettled(beforeSearchSig, minWaitMs = 90, maxWaitMs = 420)
+            control.awaitSettled(beforeSearchSig, minWaitMs = 110, maxWaitMs = 420)
             val searchSettleMs = elapsedMs(settleStartS)
+            SpeculativeTreeCache.invalidate()
             var afterSearchObs = control.observeTreeFast()
             LifecycleFlightRecorder.recordDecision(0, "PRE_LOOP_FAST", "0-GPU in-app auto-search \"$searchTarget\"")
             LifecycleFlightRecorder.recordAction(
@@ -816,18 +957,70 @@ class AgentLoop(
             )
             var hit = InAppTabResolver.findBestInAppControl(
               targetQuery = searchTarget,
-              elements = afterSearchObs.elements.filter { !it.editable },
+              elements = afterSearchObs.elements,
               foregroundAppLabel = initialFgLabel,
+              excludeSearchEchoes = true,
             )
-            if (hit == null) {
-              delay(160)
+            for (pollAttempt in 1..2) {
+              if (hit != null) break
+              delay(175)
               SpeculativeTreeCache.invalidate()
               afterSearchObs = control.observeTreeFast()
               hit = InAppTabResolver.findBestInAppControl(
                 targetQuery = searchTarget,
-                elements = afterSearchObs.elements.filter { !it.editable },
+                elements = afterSearchObs.elements,
                 foregroundAppLabel = initialFgLabel,
+                excludeSearchEchoes = true,
               )
+            }
+            if (hit == null && queryVariants.size > 1) {
+              for (altQuery in queryVariants.drop(1)) {
+                val repStartNs = SystemClock.elapsedRealtimeNanos()
+                val replaced = control.replaceFieldText(altQuery, afterSearchObs.elements)
+                val repActMs = elapsedMs(repStartNs)
+                perf.addAction(repActMs)
+                if (!replaced) continue
+                lastQuery = altQuery
+                preExecutedActionKeys.add("search:${altQuery.lowercase()}")
+                history.add("search \"$altQuery\" -> ok (phonetic/ASR retry)")
+                delay(240)
+                SpeculativeTreeCache.invalidate()
+                afterSearchObs = control.observeTreeFast()
+                LifecycleFlightRecorder.recordAction(
+                  command = "search \"$altQuery\" (variant)",
+                  status = "OK",
+                  actionMs = repActMs,
+                  settleMs = 240.0,
+                  uiDiff = "els=${afterSearchObs.elements.size}",
+                  targetDetail = "query=\"$altQuery\"",
+                )
+                hit = InAppTabResolver.findBestInAppControl(
+                  targetQuery = altQuery,
+                  elements = afterSearchObs.elements,
+                  foregroundAppLabel = initialFgLabel,
+                  excludeSearchEchoes = true,
+                ) ?: InAppTabResolver.findBestInAppControl(
+                  targetQuery = searchTarget,
+                  elements = afterSearchObs.elements,
+                  foregroundAppLabel = initialFgLabel,
+                  excludeSearchEchoes = true,
+                )
+                if (hit != null && hit.first.actionable) break
+              }
+              if (hit == null && !lastQuery.equals(searchTarget, ignoreCase = true)) {
+                if (control.replaceFieldText(searchTarget, afterSearchObs.elements)) {
+                  lastQuery = searchTarget
+                  delay(180)
+                  SpeculativeTreeCache.invalidate()
+                  afterSearchObs = control.observeTreeFast()
+                  hit = InAppTabResolver.findBestInAppControl(
+                    targetQuery = searchTarget,
+                    elements = afterSearchObs.elements,
+                    foregroundAppLabel = initialFgLabel,
+                    excludeSearchEchoes = true,
+                  )
+                }
+              }
             }
             carryObs = afterSearchObs
             if (hit != null && hit.first.actionable) {
@@ -846,14 +1039,22 @@ class AgentLoop(
               if (tapped) {
                 perf.mode = "instant"
                 perf.addInstantHit()
-                control.awaitSettled(beforeTapSig, minWaitMs = 45, maxWaitMs = 260)
-                LifecycleFlightRecorder.annotateLatestActionDiff("uiChanged=${control.uiSignature() != beforeTapSig}")
+                val tapSettleNs = SystemClock.elapsedRealtimeNanos()
+                control.awaitSettled(beforeTapSig, minWaitMs = 55, maxWaitMs = 300)
+                LifecycleFlightRecorder.annotateLatestActionDiff(
+                  uiDiff = "uiChanged=${control.uiSignature() != beforeTapSig}",
+                  settleMs = elapsedMs(tapSettleNs),
+                )
                 log("\u26A1 instant auto-search: tap \"${el.label}\" -> ok")
                 completed = true
                 return true
               }
+            } else {
+              inAppOffscreenHint = "Note: Search query \"$lastQuery\" is ALREADY entered in the search bar. Do NOT emit search again and do NOT tap the search EditText field — tap the matching result row below the search bar, or swipe up to scroll results."
             }
           }
+        } else if (searchTarget != null && !hasSearchUi) {
+          inAppOffscreenHint = "Note: Target \"$searchTarget\" is not visible here and this screen has no Search bar (you may be inside an open thread/detail view). Emit back once to return to the main list with Search, and NEVER type \"$searchTarget\" into a Message compose field."
         }
       }
       if (openedLead && taskUrl != null) {
@@ -1006,7 +1207,9 @@ class AgentLoop(
       var somCropWidth = 0
       var pendingOpticalZoomCenter: Pair<Double, Double>? = null
       var lastOpticalZoomSig = ""
-      val actionKeyCounts = mutableMapOf<String, Int>()
+      val actionKeyCounts = mutableMapOf<String, Int>().apply {
+        for (k in preExecutedActionKeys) put(k, 2)
+      }
       var repeatLoopTripped = false
       val cycleGraph = TuringMachineOracle.StateSpaceCycleGraph()
       var activeStateNodeId = 0L
@@ -1088,66 +1291,89 @@ class AgentLoop(
             }
             is DiveAction.Tap -> {
               val el = els.firstOrNull { it.index == a.index }
-              tapRisky(el)?.let { warnRiskyGo(it, history) }
-              val ok = if (el != null) control.clickElement(el) else false
-              actions++
               val shownLabel = el?.label?.takeIf { it.isNotEmpty() } ?: el?.identifier ?: ""
-              history.add("tap ${a.index} ($shownLabel) -> ${if (ok) "ok" else "failed"}")
-              if (!ok) failedHere.add(key)
-              log(history.last())
-              if (ok && el != null) {
-                InstantGrammar.recordExecuted(InstantGrammar.InstantOp.TapElement(el))
-              }
-              if (ok && el != null && !el.editable && directTargets.any { it.index == el.index }) {
-                alreadyTapped.add(normalizeLabel(el.label))
-                alreadyTapped.add(normalizeLabel(el.label.substringBefore(" \u00B7 ")))
-              }
-              if (ok && el != null && el.editable) {
-                control.awaitFocusedEditable(320)
-              }
-              var finished = false
-              if (isSendControl(el) && ok) {
-                var leftover = control.focusedEditable()?.value
-                for (poll in 0 until 3) {
-                  if (leftover.isNullOrBlank()) break
-                  delay(80)
-                  leftover = control.focusedEditable()?.value
+              val alreadySearched = actionKeyCounts.keys.any { it.startsWith("search:") }
+              if (el != null && InAppTabResolver.isUnrelatedPersonRowTap(explicitChatTarget, el)) {
+                failedHere.add(key)
+                history.add("tap ${a.index} ($shownLabel) -> blocked (unrelated contact; target is \"$explicitChatTarget\")")
+                note = "Note: Blocked tapping unrelated row \"$shownLabel\" because the requested target is \"$explicitChatTarget\". Use search \"$explicitChatTarget\" or swipe up to scroll."
+                log(history.last())
+                StepOutcome(false, false, false, currentTrust, el)
+              } else if (el != null && alreadySearched && el.editable && ControlService.isSearchOrAddressField(el)) {
+                failedHere.add(key)
+                history.add("tap ${a.index} ($shownLabel) -> blocked (search query already entered; tap a result row below instead)")
+                note = "Note: Do NOT tap the search input field (#${a.index}) again — tap the matching result row below the search bar."
+                log(history.last())
+                StepOutcome(false, false, false, currentTrust, el)
+              } else {
+                tapRisky(el)?.let { warnRiskyGo(it, history) }
+                val ok = if (el != null) control.clickElement(el) else false
+                actions++
+                history.add("tap ${a.index} ($shownLabel) -> ${if (ok) "ok" else "failed"}")
+                if (!ok) failedHere.add(key)
+                log(history.last())
+                if (ok && el != null) {
+                  InstantGrammar.recordExecuted(InstantGrammar.InstantOp.TapElement(el))
                 }
-                finished = finishIfSent(true, true, leftover)
+                if (ok && el != null && !el.editable && directTargets.any { it.index == el.index }) {
+                  alreadyTapped.add(normalizeLabel(el.label))
+                  alreadyTapped.add(normalizeLabel(el.label.substringBefore(" \u00B7 ")))
+                }
+                if (ok && el != null && el.editable) {
+                  control.awaitFocusedEditable(320)
+                }
+                var finished = false
+                if (isSendControl(el) && ok) {
+                  var leftover = control.focusedEditable()?.value
+                  for (poll in 0 until 3) {
+                    if (leftover.isNullOrBlank()) break
+                    delay(80)
+                    leftover = control.focusedEditable()?.value
+                  }
+                  finished = finishIfSent(true, true, leftover)
+                }
+                val nextTrust = if (el != null && el.editable) 1 else 2
+                StepOutcome(ok, ok, finished, nextTrust, el)
               }
-              val nextTrust = if (el != null && el.editable) 1 else 2
-              StepOutcome(ok, ok, finished, nextTrust, el)
             }
             is DiveAction.TapText -> {
               val target = control.findElementByLabel(a.label)
-              tapRisky(target)?.let { warnRiskyGo(it, history) }
-              val ok = if (target != null) control.clickElement(target) else false
-              actions++
-              history.add("tap_text \"${a.label}\" -> ${if (ok) "ok" else "failed"}")
-              if (!ok) failedHere.add(key)
-              log(history.last())
-              if (ok && target != null) {
-                InstantGrammar.recordExecuted(InstantGrammar.InstantOp.TapElement(target))
-              }
-              if (ok && target != null && !target.editable && directTargets.any { it.label.equals(target.label, true) }) {
-                alreadyTapped.add(normalizeLabel(target.label))
-                alreadyTapped.add(normalizeLabel(target.label.substringBefore(" \u00B7 ")))
-              }
-              if (ok && target != null && target.editable) {
-                control.awaitFocusedEditable(320)
-              }
-              var finished = false
-              if (isSendControl(target) && ok) {
-                var leftover = control.focusedEditable()?.value
-                for (poll in 0 until 3) {
-                  if (leftover.isNullOrBlank()) break
-                  delay(80)
-                  leftover = control.focusedEditable()?.value
+              if (target != null && InAppTabResolver.isUnrelatedPersonRowTap(explicitChatTarget, target)) {
+                failedHere.add(key)
+                history.add("tap_text \"${a.label}\" -> blocked (unrelated contact; target is \"$explicitChatTarget\")")
+                note = "Note: Blocked tapping unrelated row \"${target.label}\" because the requested target is \"$explicitChatTarget\". Use search \"$explicitChatTarget\" or swipe up."
+                log(history.last())
+                StepOutcome(false, false, false, currentTrust, target)
+              } else {
+                tapRisky(target)?.let { warnRiskyGo(it, history) }
+                val ok = if (target != null) control.clickElement(target) else false
+                actions++
+                history.add("tap_text \"${a.label}\" -> ${if (ok) "ok" else "failed"}")
+                if (!ok) failedHere.add(key)
+                log(history.last())
+                if (ok && target != null) {
+                  InstantGrammar.recordExecuted(InstantGrammar.InstantOp.TapElement(target))
                 }
-                finished = finishIfSent(true, true, leftover)
+                if (ok && target != null && !target.editable && directTargets.any { it.label.equals(target.label, true) }) {
+                  alreadyTapped.add(normalizeLabel(target.label))
+                  alreadyTapped.add(normalizeLabel(target.label.substringBefore(" \u00B7 ")))
+                }
+                if (ok && target != null && target.editable) {
+                  control.awaitFocusedEditable(320)
+                }
+                var finished = false
+                if (isSendControl(target) && ok) {
+                  var leftover = control.focusedEditable()?.value
+                  for (poll in 0 until 3) {
+                    if (leftover.isNullOrBlank()) break
+                    delay(80)
+                    leftover = control.focusedEditable()?.value
+                  }
+                  finished = finishIfSent(true, true, leftover)
+                }
+                val nextTrust = if (target != null && target.editable) 1 else 2
+                StepOutcome(ok, ok, finished, nextTrust, target)
               }
-              val nextTrust = if (target != null && target.editable) 1 else 2
-              StepOutcome(ok, ok, finished, nextTrust, target)
             }
             is DiveAction.TapPoint -> {
               val effCropH = somCropHeight.takeIf { it > 0 } ?: h
@@ -1326,10 +1552,14 @@ class AgentLoop(
               StepOutcome(ok, ok, false, 2, null)
             }
             is DiveAction.SearchQuery -> {
-              val ok = control.executeCompoundSearch(a.query, els, focusedField)
+              val shouldSubmitIme = control.foregroundHandlesWebLinks() || explicitChatTarget == null
+              val ok = control.executeCompoundSearch(a.query, els, focusedField, submitIme = shouldSubmitIme)
               actions++
-              history.add("search \"${a.query.take(36)}\" -> ${if (ok) "ok" else "failed"}")
-              if (!ok) failedHere.add(key)
+              history.add("search \"${a.query.take(36)}\" -> ${if (ok) "ok" else "failed (no search bar on screen)"}")
+              if (!ok) {
+                failedHere.add(key)
+                note = "Note: No Search bar exists on this screen (you may be inside an open thread/detail view). Emit back once to return to the main list with Search, and NEVER type \"${a.query}\" into a Message compose field."
+              }
               log(history.last())
               if (ok) lastTyped = a.query
               StepOutcome(ok, ok, false, 2, null)
@@ -1847,7 +2077,17 @@ class AgentLoop(
           if (!tryLaneB) return 0
           val textNote = note
           note = ""
-          val laneBElements = decision.prunedElements.ifEmpty { els.take(if (onHomeLauncherNow) 8 else 14) }
+          val laneBElements = decision.prunedElements.ifEmpty {
+            UiEngram.pruneElementsForTextLane(
+              elements = els,
+              priorTarget = decision.targetElement,
+              directTargets = directTargets,
+              focusedField = focusedField,
+              queryVec = decision.context.queryVec,
+              maxControls = if (onHomeLauncherNow) 20 else 36,
+              queryVecInt8 = decision.context.queryVecInt8,
+            )
+          }
           val laneBBudget = if (shortMultilingualTextCandidate && sendGoal == null) {
             LANE_B_FAST_MAX_TOKENS
           } else {

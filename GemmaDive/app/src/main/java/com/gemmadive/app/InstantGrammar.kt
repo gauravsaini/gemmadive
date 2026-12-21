@@ -123,6 +123,14 @@ object InstantGrammar {
     "^(?:tap|click|press|select|choose|dabao|daba|chuno)(?:\\s+on)?\\s+(.+)$",
     RegexOption.IGNORE_CASE,
   )
+  private val tapSuffixRegex = Regex(
+    "^(.+?)\\s+(?:(?:pe|par|ko)\\s+)?(?:click\\s+karo|click\\s+kr|click\\s+kar\\s+do|tap\\s+karo|tap\\s+kr|tap\\s+kar\\s+do|press\\s+karo|dabao|daba\\s+do|select\\s+karo|chuno)$",
+    RegexOption.IGNORE_CASE,
+  )
+  private val sovPossessiveUiTailRegex = Regex(
+    "\\s+(?:ki|ka|ke)\\s+(?:chats?|chart|conversation|thread|dms?|messages?|texts?|button|btn|option|tab|icon|row|item)$",
+    RegexOption.IGNORE_CASE,
+  )
   private val articlePrefixRegex = Regex("^(?:the\\s+|a\\s+|an\\s+)", RegexOption.IGNORE_CASE)
   private val trailingControlNounRegex = Regex(
     "\\s+(?:menu|button|btn|option|tab|row|item|control|icon|link|tile|card|switch|toggle|settings|setting|entry)$",
@@ -376,22 +384,34 @@ object InstantGrammar {
       }
     }
 
-    // 3. Direct 1ms "type <text>" (or "type message <text>") when a field is already focused on screen
+    // 3. Direct 1ms "type <text>" (or "type message <text>") when a field is focused OR a single compose box is visible
     val typeMatch = typeDirectRegex.matchEntire(clean) ?: likhoDirectRegex.matchEntire(clean)
-    if (typeMatch != null && focusedField != null) {
-      val payload = typeMatch.groupValues[1].trim().trim('"', '\'', '\u201c', '\u201d')
-      if (payload.isNotEmpty() && !payload.equals("message", ignoreCase = true)) {
-        return InstantOp.TypeDirect(payload)
+    if (typeMatch != null) {
+      val hasSingleEditableBox = focusedField != null ||
+        elements.count { it.editable && it.enabled && !ControlService.isSearchOrAddressField(it) } == 1
+      if (hasSingleEditableBox) {
+        val payload = typeMatch.groupValues[1].trim().trim('"', '\'', '\u201c', '\u201d')
+        if (payload.isNotEmpty() && !payload.equals("message", ignoreCase = true)) {
+          return InstantOp.TypeDirect(payload)
+        }
       }
     }
 
-    // 4. Direct 1ms "tap <visible label>" when unambiguously present on the live screen.
-    val tapMatch = tapPrefixRegex.matchEntire(clean)
-    if (tapMatch != null && elements.isNotEmpty()) {
-      matchSingleVisibleElement(tapMatch.groupValues[1], elements)?.let {
+    // 4. Direct 1ms "tap <visible label>" (English prefix or Hinglish/SOV suffix) when unambiguously present on the live screen.
+    val rawTapTarget = tapPrefixRegex.matchEntire(clean)?.groupValues?.get(1)
+      ?: tapSuffixRegex.matchEntire(clean)?.groupValues?.get(1)?.let { sovPossessiveUiTailRegex.replaceFirst(it.trim(), "").trim() }
+    if (rawTapTarget != null && elements.isNotEmpty()) {
+      matchSingleVisibleElement(rawTapTarget, elements)?.let {
         return InstantOp.TapElement(it)
       }
-      InAppTabResolver.findBestInAppControl(tapMatch.groupValues[1], elements, foregroundAppLabel)?.let {
+      val skipEchoes = !rawTapTarget.trim().startsWith("ask ", ignoreCase = true) &&
+        !rawTapTarget.trim().startsWith("search ", ignoreCase = true)
+      InAppTabResolver.findBestInAppControl(
+        targetQuery = rawTapTarget,
+        elements = elements,
+        foregroundAppLabel = foregroundAppLabel,
+        excludeSearchEchoes = skipEchoes,
+      )?.let {
         return InstantOp.TapElement(it.first)
       }
     }
@@ -408,6 +428,7 @@ object InstantGrammar {
           targetQuery = inAppIntent.targetQuery,
           elements = elements,
           foregroundAppLabel = foregroundAppLabel,
+          excludeSearchEchoes = inAppIntent.isExplicitChatTarget,
         )
         if (inAppHit != null) {
           return InstantOp.TapElement(inAppHit.first)
@@ -425,6 +446,45 @@ object InstantGrammar {
     }
 
     return null
+  }
+
+  /**
+   * Zero-Regex, zero-allocation fast collapse of consecutive identical letters on an already-normalized
+   * lowercase string (`"ishaan"` -> `"ishan"`). Returns `norm` unchanged (0 allocations) when no adjacent
+   * duplicate letters exist.
+   */
+  internal fun collapseAdjacentLettersFast(norm: String): String {
+    val len = norm.length
+    if (len < 2) return norm
+    var hasDup = false
+    for (i in 1 until len) {
+      val c = norm[i]
+      if (c == norm[i - 1] && Character.isLetter(c)) {
+        hasDup = true
+        break
+      }
+    }
+    if (!hasDup) return norm
+    val sb = StringBuilder(len)
+    var prev = '\u0000'
+    for (i in 0 until len) {
+      val c = norm[i]
+      if (c == prev && Character.isLetter(c)) continue
+      sb.append(c)
+      prev = c
+    }
+    return sb.toString()
+  }
+
+  private fun isNormalizedQueryEcho(full: String): Boolean {
+    if (full.length < 7) return false
+    val c0 = full[0]
+    if (c0 != 'a' && c0 != 's' && c0 != 'l') return false
+    return full.startsWith("ask meta ai ") ||
+      full.startsWith("ask ai ") ||
+      full.startsWith("search for ") ||
+      full.startsWith("look up ") ||
+      full.startsWith("search web ")
   }
 
   /**
@@ -448,6 +508,8 @@ object InstantGrammar {
     }
     val q = normalizeLabel(targetRaw)
     if (q.length < 2) return null
+    val qCollapsed = collapseAdjacentLettersFast(q)
+    val skipEchoes = !q.startsWith("ask ") && !q.startsWith("search ") && !q.startsWith("look up ")
 
     var bestEl: DiveElement? = null
     var bestScore = 0
@@ -459,14 +521,23 @@ object InstantGrammar {
       if (!el.enabled || el.label.isBlank()) continue
       val rawLabel = el.label
       val full = normalizeLabel(rawLabel)
+      if (skipEchoes && isNormalizedQueryEcho(full)) continue
       val sepIdx = rawLabel.indexOf(" \u00B7 ")
       val title = if (sepIdx >= 0) normalizeLabel(rawLabel.substring(0, sepIdx)) else full
-      val baseScore = when {
+      var baseScore = when {
         title == q || full == q -> 120
         q.length >= 2 && title.startsWith("$q ") -> 108
         q.length >= 3 && title.startsWith(q) -> 95
         q.length >= 4 && full.contains(q) -> 72
         else -> 0
+      }
+      if (baseScore == 0 && qCollapsed.length >= 4 && title.isNotEmpty() && title[0] == qCollapsed[0]) {
+        val titleCollapsed = collapseAdjacentLettersFast(title)
+        baseScore = when {
+          titleCollapsed == qCollapsed -> 114
+          titleCollapsed.startsWith("$qCollapsed ") -> 104
+          else -> 0
+        }
       }
       if (baseScore == 0) continue
       val score = baseScore + (if (el.actionable) 20 else 0)
@@ -559,7 +630,12 @@ object InstantGrammar {
     if (!isOnHomeLauncher && elements.isNotEmpty()) {
       val inAppIntent = InAppTabResolver.parseInAppIntent(clean)
       if (inAppIntent != null && !inAppIntent.explicitlyMentionsApp) {
-        val hit = InAppTabResolver.findBestInAppControl(inAppIntent.targetQuery, elements, foregroundAppLabel)
+        val hit = InAppTabResolver.findBestInAppControl(
+          targetQuery = inAppIntent.targetQuery,
+          elements = elements,
+          foregroundAppLabel = foregroundAppLabel,
+          excludeSearchEchoes = inAppIntent.isExplicitChatTarget,
+        )
         if (hit != null && hit.second >= 120) return hit.second
       }
     }

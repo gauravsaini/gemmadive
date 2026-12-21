@@ -218,23 +218,27 @@ object InAppTabResolver {
     RegexOption.IGNORE_CASE,
   )
   private val viewHereSuffixRegex = Regex(
-    "^(.+?)\\s+(?:dikhao|dikha\\s+do|dekho|dekhna\\s+hai|check\\s+karo)$",
+    "^(.+?)\\s+(?:dikhao|dikha\\s+do|dekho|dekhna\\s+hai|check\\s+karo|(?:pe|par|mein|me)\\s+(?:jao|chalo))$",
     RegexOption.IGNORE_CASE,
   )
   private val openChatWithRegex = Regex(
-    "^(?:open|show|go\\s+to|tap|click|send|write|compose|kholo|khol|dikhao|bhejo)\\s+(?:(?:a|the)\\s+)?(?:chat|conversation|thread|dm|messages?|texts?)\\s+(?:with|from|of|for|by|to)\\s+(.+)$",
+    "^(?:open|show|go\\s+to|tap|click|send|write|compose|kholo|khol|kolo|holo|callo|dikhao|bhejo)\\s+(?:(?:a|the)\\s+)?(?:chats?|charts?|conversation|thread|dms?|messages?|texts?)\\s+(?:with|from|of|for|by|to)\\s+(.+)$",
     RegexOption.IGNORE_CASE,
   )
   private val openNamedChatSuffixRegex = Regex(
-    "^(?:open|show|go\\s+to|tap|click|kholo|khol|dikhao)\\s+(.+?)\\s+(?:chat|chats|conversation|thread|dm|dms|message|messages)$",
+    "^(?:open|show|go\\s+to|tap|click|kholo|khol|kolo|holo|callo|dikhao)\\s+(.+?)\\s+(?:chat|chats|chart|charts|conversation|thread|dm|dms|message|messages)$",
+    RegexOption.IGNORE_CASE,
+  )
+  private val sovNamedChatRegex = Regex(
+    "^(?:(?:open|show|go\\s+to|tap|click)\\s+)?(.+?)\\s*(?:\\s+(?:ki|ka|ke)|'s)\\s+(?:chats?|charts?|conversation|thread|dms?|messages?|texts?)(?:\\s+(?:(?:pe|par|mein|me|ko)\\s+)?(?:click(?:\\s+(?:karo|kr|kar\\s+do))?|tap(?:\\s+(?:karo|kr|kar\\s+do))?|press(?:\\s+(?:karo|kr))?|open(?:\\s+(?:karo|kr|kar\\s+do))?|kholo|khol(?:\\s+do)?|kolo|holo|callo|dikhao|dikha\\s+do|dabao|daba\\s+do|nikalo|jao|chalo))?$",
     RegexOption.IGNORE_CASE,
   )
   private val openInAppPrefixRegex = Regex(
-    "^(?:open|kholo|khol)\\s+(.+)$",
+    "^(?:open|kholo|khol|kolo)\\s+(.+)$",
     RegexOption.IGNORE_CASE,
   )
   private val openInAppSuffixRegex = Regex(
-    "^(.+?)\\s+(?:kholo|khol|khol\\s+do|open\\s+karo|open\\s+kar\\s+do|open\\s+kr|launch\\s+karo|chalu\\s+karo)$",
+    "^(.+?)\\s+(?:kholo|khol|khol\\s+do|kolo|callo|open\\s+karo|open\\s+kar\\s+do|open\\s+kr|launch\\s+karo|chalu\\s+karo)$",
     RegexOption.IGNORE_CASE,
   )
 
@@ -295,6 +299,18 @@ object InAppTabResolver {
       openChatWithRegex.matchEntire(clean)?.let { m ->
         val target = stripUiFiller(m.groupValues[1])
         if (target.isNotEmpty() && target.split(Regex("\\s+")).size <= 4) {
+          return ParsedIntent(
+            targetQuery = target,
+            isViewHereVerb = true,
+            isExplicitChatTarget = true,
+            explicitlyMentionsApp = false,
+          )
+        }
+      }
+      sovNamedChatRegex.matchEntire(clean)?.let { m ->
+        val target = stripUiFiller(m.groupValues[1])
+        val isGenericModifier = target.lowercase() in setOf("my", "mera", "meri", "mere", "new", "naya", "unread", "all", "the", "a")
+        if (target.isNotEmpty() && target.split(Regex("\\s+")).size <= 4 && !isGenericModifier && !mentionsApp) {
           return ParsedIntent(
             targetQuery = target,
             isViewHereVerb = true,
@@ -378,19 +394,101 @@ object InAppTabResolver {
    * Score visible elements on the current screen against `targetQuery`, including view IDs
    * (`inbox`, `messages`, `chat_tab`, `dm`) and concept aliases (`messages` -> `Inbox`, `Chats`, `Direct`).
    */
+  private val searchFilterChipLabels = setOf(
+    "links", "photos", "videos", "unread", "audio", "documents", "gifs", "stickers", "polls", "clear", "cancel", "close", "back", "navigate up",
+  )
+  private val searchEchoPrefixRegex = Regex(
+    "^(?:ask\\s+meta\\s+ai|ask\\s+ai|search\\s+for|look\\s+up|search\\s+web)\\b",
+    RegexOption.IGNORE_CASE,
+  )
+  private val genericChromeNavLabels = setOf(
+    "chat", "chats", "message", "messages", "inbox", "direct", "dm", "dms", "search", "find", "explore",
+    "back", "navigate up", "close", "clear", "cancel", "all", "unread", "favorites", "favourites", "groups", "contacts", "new chat", "compose",
+  )
+
+  /** Collapse consecutive identical letters (`"Ishaan"` -> `"ishan"`, `"Rohaan"` -> `"rohan"`) for transliterated ASR resilience. */
+  fun collapseRepeatedLetters(raw: String): String {
+    val norm = normalize(raw)
+    if (norm.length < 2) return norm
+    val sb = StringBuilder(norm.length)
+    var prev = '\u0000'
+    for (ch in norm) {
+      if (ch.isLetter() && ch == prev) continue
+      sb.append(ch)
+      prev = ch
+    }
+    return sb.toString()
+  }
+
+  /** True when `el` is an AI/web search echo prompt row (e.g. `"Ask Meta AI: <query>"`, `"Search for <query>"`). */
+  fun isQueryEchoRow(el: DiveElement): Boolean =
+    !el.editable && el.label.isNotBlank() && searchEchoPrefixRegex.containsMatchIn(el.label.trim())
+
+  /** True when `el` is a search box, filter chip (`"Links"`), or AI/web query echo rather than an actual result row. */
+  fun isSearchEchoOrFilterControl(el: DiveElement): Boolean {
+    if (el.editable) return true
+    if (ControlService.findBestSearchControl(listOf(el)) != null) return true
+    val title = normalize(el.label.substringBefore(" \u00B7 "))
+    if (title in searchFilterChipLabels) return true
+    if (isQueryEchoRow(el)) return true
+    val idLow = normalizeId(el.identifier)
+    return idLow.contains("filter_chip") || idLow.contains("search_input") || idLow.contains("search_src_text") || idLow == "search_close_btn"
+  }
+
+  /** True when `candidateLabel` matches `targetQuery` directly or via collapsed-letter phonetic tokens (`"Ishaan"` <-> `"Ishan Bakshi"`). */
+  fun matchesPersonOrItemTarget(targetQuery: String, candidateLabel: String): Boolean {
+    val q = normalize(targetQuery)
+    val title = normalize(candidateLabel.substringBefore(" \u00B7 "))
+    if (q.length < 2 || title.isEmpty() || title in genericChromeNavLabels) return false
+    if (title == q || title.startsWith("$q ") || (q.length >= 4 && title.contains(q))) return true
+    val qCol = collapseRepeatedLetters(q)
+    val tCol = collapseRepeatedLetters(title)
+    if (qCol.length >= 3 && (tCol == qCol || tCol.startsWith("$qCol ") || (qCol.length >= 4 && tCol.startsWith(qCol)))) return true
+    val qTokens = qCol.split(' ').filter { it.length >= 3 }
+    val tTokens = tCol.split(' ').filter { it.length >= 3 }
+    return qTokens.isNotEmpty() && qTokens.all { qt -> tTokens.any { tt -> tt == qt || (qt.length >= 4 && tt.startsWith(qt)) } }
+  }
+
+  /**
+   * True when the user asked for a specific person's chat (`explicitChatTarget`), and `tappedEl`
+   * is a labeled content/contact row for a DIFFERENT person (e.g. tapping `"*Romeo"` when asked for `"Ishan Bakshi"`).
+   */
+  fun isUnrelatedPersonRowTap(explicitChatTarget: String?, tappedEl: DiveElement?): Boolean {
+    val target = explicitChatTarget?.trim()?.takeIf { it.length >= 2 } ?: return false
+    val el = tappedEl ?: return false
+    if (el.editable || el.label.isBlank()) return false
+    if (ControlService.findBestSearchControl(listOf(el)) != null) return false
+    val title = normalize(el.label.substringBefore(" \u00B7 "))
+    if (title.isEmpty() || title in genericChromeNavLabels || title in searchFilterChipLabels) return false
+    if (matchesPersonOrItemTarget(target, el.label)) return false
+    val qColTokens = collapseRepeatedLetters(target).split(' ').filter { it.length >= 3 }
+    val tColTokens = collapseRepeatedLetters(title).split(' ').filter { it.length >= 3 }
+    if (qColTokens.isEmpty() || tColTokens.isEmpty()) return false
+    val anyTokenOverlap = qColTokens.any { qt ->
+      tColTokens.any { tt -> tt == qt || tt.startsWith(qt.take(3)) || qt.startsWith(tt.take(3)) }
+    }
+    return !anyTokenOverlap
+  }
+
   fun findBestInAppControl(
     targetQuery: String,
     elements: List<DiveElement>,
     foregroundAppLabel: String = "",
+    excludeSearchEchoes: Boolean = false,
   ): Pair<DiveElement, Int>? {
     val q = normalize(targetQuery)
     if (q.length < 2 || elements.isEmpty()) return null
     if (q.contains('.') && !q.contains(' ')) return null // URL, not an in-app tab
+    val qCollapsed = collapseRepeatedLetters(q)
+    val qCollapsedWords = qCollapsed.split(' ').filter { it.length >= 3 }
     val fgNorm = normalize(foregroundAppLabel)
     val aliases = conceptAliases[q] ?: setOf(q)
     val idTokens = conceptViewIdTokens[q].orEmpty()
 
-    val scored = elements.filter { it.enabled && (it.label.isNotBlank() || it.identifier.isNotBlank()) }
+    val scored = elements.filter {
+      it.enabled && (it.label.isNotBlank() || it.identifier.isNotBlank()) &&
+        (!excludeSearchEchoes || !isSearchEchoOrFilterControl(it))
+    }
       .mapNotNull { el ->
         val full = normalize(el.label)
         val title = normalize(el.label.substringBefore(" \u00B7 "))
@@ -409,14 +507,29 @@ object InAppTabResolver {
         }
         val wordPrefixHit = !exactDirect && !exactAlias && q.length >= 2 && title.startsWith("$q ")
         val prefixHit = !exactDirect && !exactAlias && !wordPrefixHit && q.length >= 3 && title.startsWith(q)
-        val containsHit = !exactDirect && !exactAlias && !wordPrefixHit && !prefixHit && q.length >= 4 && full.contains(q)
+        val titleCollapsed = collapseRepeatedLetters(title)
+        val titleCollapsedWords = titleCollapsed.split(' ').filter { it.isNotEmpty() }
+        val phoneticExactHit = !exactDirect && !exactAlias && !wordPrefixHit && !prefixHit &&
+          qCollapsed.length >= 4 && titleCollapsed == qCollapsed
+        val phoneticLeadPrefixHit = !exactDirect && !exactAlias && !wordPrefixHit && !prefixHit && !phoneticExactHit &&
+          qCollapsed.length >= 4 && titleCollapsed.startsWith("$qCollapsed ")
+        val phoneticTokenHit = !exactDirect && !exactAlias && !wordPrefixHit && !prefixHit && !phoneticExactHit &&
+          !phoneticLeadPrefixHit && qCollapsed.length >= 4 && !isQueryEchoRow(el) &&
+          qCollapsedWords.isNotEmpty() && qCollapsedWords.all { qw ->
+            titleCollapsedWords.any { tw -> tw == qw || (qw.length >= 4 && tw.startsWith(qw)) }
+          }
+        val containsHit = !exactDirect && !exactAlias && !wordPrefixHit && !prefixHit &&
+          !phoneticExactHit && !phoneticLeadPrefixHit && !phoneticTokenHit && q.length >= 4 && full.contains(q)
 
         val base = when {
           exactDirect -> 130
           exactAlias && idHit -> 126
           exactAlias -> 118
+          phoneticExactHit -> 116
           idHit && el.actionable -> 114
+          phoneticLeadPrefixHit -> 110
           wordPrefixHit -> 108
+          phoneticTokenHit -> 102
           prefixHit -> 96
           containsHit -> 74
           else -> 0
@@ -496,15 +609,16 @@ object InAppTabResolver {
   private fun stripUiFiller(raw: String): String {
     var s = raw.trim().trim('"', '\'', '\u201c', '\u201d')
       .replace(Regex("^(?:the|a|an|my|mere|apna)\\s+", RegexOption.IGNORE_CASE), "")
+      .replace(Regex("'s$", RegexOption.IGNORE_CASE), "")
       .trim()
     val trailing = Regex(
-      "\\s+(?:tab|section|screen|page|button|btn|icon|option|menu|item|row|chat|chats|conversation|message|messages|dm|dms|app|application)$",
+      "\\s+(?:(?:ki|ka|ke)\\s+)?(?:tab|section|screen|page|button|btn|icon|option|menu|item|row|chat|chats|chart|conversation|message|messages|dm|dms|app|application)$",
       RegexOption.IGNORE_CASE,
     )
     var prev = -1
     while (s.length != prev && s.contains(' ')) {
       prev = s.length
-      s = trailing.replaceFirst(s, "").trim()
+      s = trailing.replaceFirst(s, "").replace(Regex("'s$", RegexOption.IGNORE_CASE), "").trim()
     }
     return s
   }
