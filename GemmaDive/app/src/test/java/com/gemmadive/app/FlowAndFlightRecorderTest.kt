@@ -561,5 +561,10 @@ class FlowAndFlightRecorderTest {
     assertNotNull(holoParsed)
     assertTrue(holoParsed!!.isExplicitChatTarget)
     assertEquals("ronit", holoParsed.targetQuery)
+
+    // 7. Custom GemmaDive E2B .litertlm bundle resolves to E2B_CUSTOM without breaking stock E2B or E4B
+    assertEquals(ModelCatalog.E2B_CUSTOM, ModelCatalog.detectFromName("gemma-4-E2B-gemmadive-android.litertlm"))
+    assertEquals(ModelCatalog.E2B, ModelCatalog.detectFromName("gemma-4-E2B-it-gpu.litertlm"))
+    assertEquals(ModelCatalog.E4B, ModelCatalog.detectFromName("gemma-4-E4B-it-gpu.litertlm"))
   }
 }

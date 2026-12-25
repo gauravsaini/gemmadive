@@ -1,6 +1,6 @@
 package com.gemmadive.app
 
-/** On-device model files, served from Hugging Face litert-community (same source as Gallery). */
+/** Model list for on-device LiteRT-LM files served from Hugging Face or local Downloads. */
 data class DiveModel(
   val key: String,
   val shortName: String,
@@ -13,6 +13,14 @@ data class DiveModel(
 }
 
 object ModelCatalog {
+  val E2B_CUSTOM = DiveModel(
+    key = "e2b-dive",
+    shortName = "E2B-Dive",
+    name = "gemma-4-E2B-gemmadive (custom Android UI tune)",
+    repo = "0xgsai/gemma-4-E2B-gemmadive-android",
+    file = "gemma-4-E2B-gemmadive-android.litertlm",
+    approxBytes = 2_481_831_936L,
+  )
   val E2B = DiveModel(
     key = "e2b",
     shortName = "E2B",
@@ -29,16 +37,17 @@ object ModelCatalog {
     file = "gemma-4-E4B-it-gpu.litertlm",
     approxBytes = 3_310_000_000L,
   )
-  val ALL = listOf(E2B, E4B)
-  /** Default auto-downloaded on first launch. E2B fits far more phones. */
+  val ALL = listOf(E2B, E2B_CUSTOM, E4B)
+  /** Default model downloaded on first launch. */
   val DEFAULT = E2B
 
   fun byKey(key: String?): DiveModel =
     ALL.firstOrNull { it.key.equals(key, ignoreCase = true) } ?: DEFAULT
 
-  /** Generic filename detection for models copied or picked from outside the app. */
+  /** Match external .litertlm files copied to Downloads or chosen with the file picker. */
   fun detectFromName(name: String): DiveModel? {
     val lower = name.lowercase()
+    if (lower.contains("gemmadive") || lower.contains("e2b-dive")) return E2B_CUSTOM
     return ALL.firstOrNull { lower.contains(it.key) }
   }
 }
