@@ -379,17 +379,25 @@ class ModelDownloader(private val context: Context) {
         while (true) {
           coroutineContext.ensureActive()
           val before = done
-          val conn = (URL(model.url).openConnection() as HttpURLConnection).apply {
+          val segment = segmentFor(model, done)
+          val conn = (URL(segment.url).openConnection() as HttpURLConnection).apply {
             connectTimeout = 30_000
             readTimeout = 30_000
             setRequestProperty("User-Agent", "GemmaDive/0.5")
-            if (done > 0) setRequestProperty("Range", "bytes=$done-")
+            if (segment.offsetInSegment > 0) {
+              setRequestProperty("Range", "bytes=${segment.offsetInSegment}-")
+            }
             instanceFollowRedirects = true
           }
           try {
             val code = conn.responseCode
             if (code == 416 && done > 0) {
               val totalFromRange = parseContentRangeTotal(conn.getHeaderField("Content-Range"))
+              if (model.partUrls.isNotEmpty() && done < model.approxBytes) {
+                // Offset sits exactly on a part boundary; next loop picks the next part.
+                if (done == segment.segmentEnd) continue
+                throw IllegalStateException("part resume rejected at $done for ${model.file}")
+              }
               if (totalFromRange > 0 && done >= totalFromRange) {
                 total = totalFromRange
                 break
@@ -404,7 +412,12 @@ class ModelDownloader(private val context: Context) {
               throw IllegalStateException("download failed: HTTP $code for ${model.url}")
             }
             val contentLength = conn.getHeaderFieldLong("Content-Length", -1L)
-            if (code == HttpURLConnection.HTTP_PARTIAL) {
+            if (model.partUrls.isNotEmpty()) {
+              if (code == HttpURLConnection.HTTP_OK && segment.offsetInSegment > 0) {
+                throw IllegalStateException("server ignored Range for part of ${model.file}")
+              }
+              total = model.approxBytes
+            } else if (code == HttpURLConnection.HTTP_PARTIAL) {
               val rangeTotal = parseContentRangeTotal(conn.getHeaderField("Content-Range"))
               total = when {
                 rangeTotal > 0 -> rangeTotal
@@ -426,7 +439,12 @@ class ModelDownloader(private val context: Context) {
               val buf = ByteArray(256 * 1024)
               while (true) {
                 coroutineContext.ensureActive()
-                val read = input.read(buf)
+                val remaining = segment.segmentEnd - done
+                if (model.partUrls.isNotEmpty() && remaining <= 0) break
+                val want = if (model.partUrls.isNotEmpty()) {
+                  minOf(buf.size.toLong(), remaining).toInt()
+                } else buf.size
+                val read = input.read(buf, 0, want)
                 if (read < 0) break
                 raf.write(buf, 0, read)
                 done += read
@@ -505,17 +523,24 @@ class ModelDownloader(private val context: Context) {
           while (true) {
             coroutineContext.ensureActive()
             val before = done
-            val conn = (URL(model.url).openConnection() as HttpURLConnection).apply {
+            val segment = segmentFor(model, done)
+            val conn = (URL(segment.url).openConnection() as HttpURLConnection).apply {
               connectTimeout = 30_000
               readTimeout = 30_000
               setRequestProperty("User-Agent", "GemmaDive/0.5")
-              if (done > 0) setRequestProperty("Range", "bytes=$done-")
+              if (segment.offsetInSegment > 0) {
+                setRequestProperty("Range", "bytes=${segment.offsetInSegment}-")
+              }
               instanceFollowRedirects = true
             }
             try {
               val code = conn.responseCode
               if (code == 416 && done > 0) {
                 val totalFromRange = parseContentRangeTotal(conn.getHeaderField("Content-Range"))
+                if (model.partUrls.isNotEmpty() && done < model.approxBytes) {
+                  if (done == segment.segmentEnd) continue
+                  throw IllegalStateException("part resume rejected at $done for ${model.file}")
+                }
                 if (totalFromRange > 0 && done >= totalFromRange) {
                   total = totalFromRange
                   break
@@ -532,7 +557,12 @@ class ModelDownloader(private val context: Context) {
               }
 
               val contentLength = conn.getHeaderFieldLong("Content-Length", -1L)
-              if (code == HttpURLConnection.HTTP_PARTIAL) {
+              if (model.partUrls.isNotEmpty()) {
+                if (code == HttpURLConnection.HTTP_OK && segment.offsetInSegment > 0) {
+                  throw IllegalStateException("server ignored Range for part of ${model.file}")
+                }
+                total = model.approxBytes
+              } else if (code == HttpURLConnection.HTTP_PARTIAL) {
                 val rangeTotal = parseContentRangeTotal(conn.getHeaderField("Content-Range"))
                 total = when {
                   rangeTotal > 0 -> rangeTotal
@@ -555,7 +585,12 @@ class ModelDownloader(private val context: Context) {
                 val buf = ByteArray(256 * 1024)
                 while (true) {
                   coroutineContext.ensureActive()
-                  val read = input.read(buf)
+                  val remaining = segment.segmentEnd - done
+                  if (model.partUrls.isNotEmpty() && remaining <= 0) break
+                  val want = if (model.partUrls.isNotEmpty()) {
+                    minOf(buf.size.toLong(), remaining).toInt()
+                  } else buf.size
+                  val read = input.read(buf, 0, want)
                   if (read < 0) break
                   out.write(buf, 0, read)
                   done += read
@@ -621,6 +656,22 @@ class ModelDownloader(private val context: Context) {
     private const val KEY_TOTAL = "total_"
     private const val KEY_URI = "uri_"
     private const val DIR_NAME = "GemmaDive"
+
+    /** One downloadable segment of a model file. Split models (GitHub release
+        parts) map a global byte offset to (part url, offset inside part);
+        single-file models are one segment covering the whole file. */
+    data class Segment(val url: String, val offsetInSegment: Long, val segmentEnd: Long)
+
+    fun segmentFor(model: DiveModel, done: Long): Segment {
+      if (model.partUrls.isEmpty()) return Segment(model.url, done, model.approxBytes)
+      var start = 0L
+      for (i in model.partUrls.indices) {
+        val size = model.partSizes.getOrElse(i) { 0L }
+        if (done < start + size) return Segment(model.partUrls[i], done - start, start + size)
+        start += size
+      }
+      return Segment(model.partUrls.last(), model.partSizes.lastOrNull() ?: 0L, start)
+    }
 
     /** Content-Range: bytes 100-999/2340 -> 2340. -1 when unknown. */
     fun parseContentRangeTotal(header: String?): Long {

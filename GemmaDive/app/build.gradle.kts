@@ -18,8 +18,8 @@ android {
     applicationId = "com.gemmadive.app"
     minSdk = 30
     targetSdk = 34
-    versionCode = 53
-    versionName = "1.7.2"
+    versionCode = 54
+    versionName = "1.7.3"
   }
 
   buildTypes {
